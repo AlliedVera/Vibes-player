@@ -1,0 +1,2371 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod audio;
+mod eq;
+mod eq_ui;
+mod library;
+mod loudness;
+mod search;
+mod spectrum;
+mod win;
+
+use audio::Audio;
+use eframe::egui::{
+    self, pos2, vec2, Align2, Color32, FontId, Key, Pos2, Rect, Response, Sense, Shape, Stroke, TextureHandle,
+    TextureId, TextureOptions, Ui,
+};
+use library::*;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
+use std::time::Duration;
+
+const BG: Color32 = Color32::from_rgb(14, 14, 18);
+const PANEL: Color32 = Color32::from_rgb(22, 22, 28);
+/// Used before any cover is known, for albums without art, and for error messages.
+const ACCENT: Color32 = Color32::from_rgb(255, 92, 120);
+/// The accent on screen right now (0xRRGGBB); follows the cover art.
+static LIVE_ACCENT: AtomicU32 = AtomicU32::new(0xFF5C78);
+
+/// Accent for filled shapes.
+fn accent() -> Color32 {
+    let [_, r, g, b] = LIVE_ACCENT.load(Ordering::Relaxed).to_be_bytes();
+    Color32::from_rgb(r, g, b)
+}
+
+/// Accent for text and thin lines: lifted so it stays readable on the dark panels.
+fn accent_bright() -> Color32 {
+    let c = accent();
+    let lum = 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
+    let k = ((165.0 - lum) / (255.0 - lum)).max(0.0);
+    let up = |v: u8| (v as f32 + (255.0 - v as f32) * k) as u8;
+    Color32::from_rgb(up(c.r()), up(c.g()), up(c.b()))
+}
+/// The one border used on every box and button.
+const EDGE: u8 = 52;
+const BALANCE_TIP: &str = "Adjusts the volume so songs are equally loud";
+const DIM: Color32 = Color32::from_rgb(150, 150, 162);
+
+// ------------------------------------------------------------------ config
+
+#[derive(Serialize, Deserialize, Clone)]
+struct Source {
+    path: PathBuf,
+    enabled: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default)]
+struct Config {
+    folders: Vec<Source>,
+    volume: f32,
+    on_top: bool,
+    show_list: bool,
+    repeat: u8, // 0 off, 1 all, 2 one
+    last_album: String,
+    view: u8,      // 0 coverflow, 1 big art, 2 mini
+    last_full: u8, // last non-mini view
+    normal_size: [f32; 2],
+    mini_size: [f32; 2],
+    /// match the loudness of songs by moving the volume
+    balance: bool,
+    /// loudness to aim for, in LUFS after the volume slider
+    balance_target: Option<f32>,
+    eq_on: bool,
+    eq2_default: eq::Curve,
+    eq2_tracks: HashMap<String, eq::Curve>, // key = file path
+    eq2_albums: HashMap<String, eq::Curve>, // key = album_key
+    // old gain-only profiles, read once and converted
+    #[serde(skip_serializing)]
+    eq_default: [f32; 12],
+    #[serde(skip_serializing)]
+    eq_tracks: HashMap<String, [f32; 12]>,
+    #[serde(skip_serializing)]
+    eq_albums: HashMap<String, [f32; 12]>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        let mut folders = vec![];
+        if let Ok(p) = std::env::var("USERPROFILE") {
+            let m = PathBuf::from(p).join("Music");
+            if m.is_dir() {
+                folders.push(Source { path: m, enabled: true });
+            }
+        }
+        Self { folders, volume: 0.8, on_top: false, show_list: true, repeat: 0, last_album: String::new(), view: 0, last_full: 0, normal_size: [345.0, 525.0], mini_size: [250.0, 250.0], balance: false, balance_target: None, eq_on: true, eq_default: [0.0; 12], eq_tracks: HashMap::new(), eq_albums: HashMap::new(), eq2_default: eq::Curve::default(), eq2_tracks: HashMap::new(), eq2_albums: HashMap::new() }
+    }
+}
+
+impl Config {
+    /// Profiles saved before points could move sideways only had gains.
+    fn migrate_eq(&mut self) {
+        let up = |g: [f32; 12]| eq::Curve { f: eq::FREQS, g };
+        if self.eq_default != [0.0; 12] {
+            self.eq2_default = up(std::mem::take(&mut self.eq_default));
+        }
+        for (k, g) in self.eq_tracks.drain() {
+            self.eq2_tracks.entry(k).or_insert(up(g));
+        }
+        for (k, g) in self.eq_albums.drain() {
+            self.eq2_albums.entry(k).or_insert(up(g));
+        }
+    }
+}
+
+/// Settings folder name. VIBES_PROFILE gives a separate one, for trying things without touching the real library.
+fn app_name() -> String {
+    match std::env::var("VIBES_PROFILE") {
+        Ok(p) if !p.is_empty() => format!("Vibes-{p}"),
+        _ => "Vibes".into(),
+    }
+}
+
+/// An exe with "portable" in its name keeps everything in a folder next to itself.
+fn portable_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let name = exe.file_stem()?.to_string_lossy().to_lowercase();
+    name.contains("portable").then(|| exe.with_file_name("Vibes-data"))
+}
+
+fn cache_path() -> Option<PathBuf> {
+    portable_dir().or_else(|| eframe::storage_dir(&app_name())).map(|d| d.join("library.json"))
+}
+
+// ------------------------------------------------------------------ editor
+
+#[derive(Clone, Default)]
+struct Field {
+    text: String,
+    init: String,
+    mixed: bool,
+}
+
+impl Field {
+    fn from_values(vals: Vec<String>) -> Self {
+        let first = vals.first().cloned().unwrap_or_default();
+        if vals.iter().all(|v| *v == first) {
+            Field { text: first.clone(), init: first, mixed: false }
+        } else {
+            Field { text: String::new(), init: String::new(), mixed: true }
+        }
+    }
+    fn dirty(&self) -> bool {
+        self.text != self.init
+    }
+    fn edit(&self) -> Option<String> {
+        self.dirty().then(|| self.text.clone())
+    }
+    fn num(&self) -> Option<u32> {
+        self.dirty().then(|| self.text.trim().parse().unwrap_or(0))
+    }
+}
+
+struct SaveDone {
+    errors: Vec<String>,
+    updated: Vec<Track>,
+}
+
+struct Editor {
+    album_scope: bool,
+    track: Track, // the focused track
+    album_tracks: Vec<Track>,
+    title: Field,
+    artist: Field,
+    album: Field,
+    album_artist: Field,
+    genre: Field,
+    year: Field,
+    track_no: Field,
+    disc: Field,
+    art: ArtAction,
+    art_tex: Option<TextureHandle>,
+    art_note: String,
+    save_folder_cover: bool,
+    saving: Option<Receiver<SaveDone>>,
+    msg: String,
+}
+
+impl Editor {
+    fn new(ctx: &egui::Context, track: Track, album_tracks: Vec<Track>, album_scope: bool) -> Self {
+        let mut e = Editor {
+            album_scope,
+            track,
+            album_tracks,
+            title: Default::default(),
+            artist: Default::default(),
+            album: Default::default(),
+            album_artist: Default::default(),
+            genre: Default::default(),
+            year: Default::default(),
+            track_no: Default::default(),
+            disc: Default::default(),
+            art: ArtAction::Keep,
+            art_tex: None,
+            art_note: String::new(),
+            save_folder_cover: false,
+            saving: None,
+            msg: String::new(),
+        };
+        e.reset_fields();
+        e.load_current_art(ctx);
+        e
+    }
+
+    fn targets(&self) -> Vec<&Track> {
+        if self.album_scope { self.album_tracks.iter().collect() } else { vec![&self.track] }
+    }
+
+    fn reset_fields(&mut self) {
+        let t = self.targets();
+        let col = |f: &dyn Fn(&Track) -> String| Field::from_values(t.iter().map(|x| f(x)).collect());
+        let nz = |n: u32| if n == 0 { String::new() } else { n.to_string() };
+        let (title, artist, album, aa, genre, year, tn, disc) = (
+            col(&|x| x.title.clone()),
+            col(&|x| x.artist.clone()),
+            col(&|x| x.album.clone()),
+            col(&|x| x.album_artist.clone()),
+            col(&|x| x.genre.clone()),
+            col(&|x| nz(x.year)),
+            col(&|x| nz(x.track)),
+            col(&|x| nz(x.disc)),
+        );
+        self.title = title;
+        self.artist = artist;
+        self.album = album;
+        self.album_artist = aa;
+        self.genre = genre;
+        self.year = year;
+        self.track_no = tn;
+        self.disc = disc;
+    }
+
+    fn load_current_art(&mut self, ctx: &egui::Context) {
+        self.art = ArtAction::Keep;
+        self.art_note.clear();
+        let img = self
+            .targets()
+            .iter()
+            .take(3)
+            .find_map(|t| cover_bytes(&t.path))
+            .and_then(|b| thumbnail(&b));
+        self.art_tex = img.map(|i| ctx.load_texture("edit_art", i, TextureOptions::LINEAR));
+        if self.art_tex.is_none() {
+            self.art_note = "No artwork yet".into();
+        }
+    }
+
+    fn set_art(&mut self, ctx: &egui::Context, raw: Vec<u8>) {
+        match prepare_art(raw) {
+            Ok((data, mime)) => {
+                if let Some(img) = thumbnail(&data) {
+                    self.art_tex = Some(ctx.load_texture("edit_art", img, TextureOptions::LINEAR));
+                }
+                self.art_note = format!("New artwork ready ({} KB)", data.len() / 1024);
+                self.art = ArtAction::Set { data, mime };
+                self.msg.clear();
+            }
+            Err(e) => self.msg = format!("Can't use that image: {e}"),
+        }
+    }
+}
+
+// ------------------------------------------------------------------ covers
+
+enum Cover {
+    Pending,
+    Missing,
+    Tex(TextureHandle),
+}
+
+// ------------------------------------------------------------------ app
+
+struct ScanJob {
+    rx: Receiver<Vec<Track>>,
+    progress: Arc<AtomicUsize>,
+}
+
+struct App {
+    cfg: Config,
+    tracks: Vec<Track>,
+    albums: Vec<Album>,
+    view: Vec<usize>,
+    search: search::Search,
+
+    cf_pos: f32,
+    cf_target: usize,
+    scroll_acc: f32,
+    covers: HashMap<String, Cover>,
+    cover_tx: Sender<CoverRequest>,
+    cover_rx: Receiver<CoverReply>,
+    cover_center: Arc<AtomicUsize>,
+    white: TextureHandle,
+    ambient: HashMap<String, TextureHandle>,
+    amb_cur: Option<String>,
+    amb_prev: Option<String>,
+    amb_t: f32,
+    amb_want: Option<String>,
+    amb_since: f64,
+    follow: bool,
+    eq: eq::Curve,
+    eq_open: bool,
+    eq_drag: Option<eq_ui::EqDrag>,
+    spectrum: spectrum::Spectrum,
+    mini_since: Option<f64>,
+    mini_vol: bool, // volume slider of the small window is dropped down
+    mini_vol_hover: bool, // the wheel changes the volume instead of the album
+    /// dominant colour per album cover
+    tints: HashMap<String, Color32>,
+    /// play button colour on screen, gliding towards the current cover's
+    tint: [f32; 3],
+    /// song the track list last scrolled to
+    list_at: Option<PathBuf>,
+    balance: loudness::Balance,
+    /// a song started: ask for its loudness on the next frame
+    balance_wanted: bool,
+
+    audio: Audio,
+    queue: Vec<Track>,
+    qi: usize,
+    fails: usize,
+    seek_drag: Option<f32>,
+    rng: u64,
+    last_title: String,
+
+    scan: Option<ScanJob>,
+    show_settings: bool,
+    settings_tab: usize,
+    editor: Option<Editor>,
+    status: String,
+    pending_drop_art: Option<Vec<u8>>,
+}
+
+fn setup_style(ctx: &egui::Context) {
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = Color32::TRANSPARENT;
+    v.window_fill = Color32::from_rgba_unmultiplied(26, 26, 36, 238);
+    v.window_corner_radius = egui::CornerRadius::same(16);
+    v.window_stroke = Stroke::new(1.0, Color32::from_white_alpha(EDGE));
+    v.extreme_bg_color = Color32::from_black_alpha(90);
+    v.widgets.noninteractive.bg_fill = PANEL;
+    v.widgets.inactive.weak_bg_fill = Color32::from_white_alpha(24);
+    v.widgets.hovered.weak_bg_fill = Color32::from_white_alpha(46);
+    v.widgets.active.weak_bg_fill = Color32::from_white_alpha(64);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_white_alpha(40));
+    for w in [
+        &mut v.widgets.noninteractive,
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+        &mut v.widgets.open,
+    ] {
+        w.corner_radius = egui::CornerRadius::same(12);
+    }
+    v.selection.bg_fill = ACCENT.linear_multiply(0.55);
+    v.hyperlink_color = ACCENT;
+    ctx.set_visuals(v);
+    ctx.global_style_mut(|s| {
+        use egui::{FontFamily::Proportional, TextStyle::*};
+        s.text_styles.insert(Body, FontId::new(14.0, Proportional));
+        s.text_styles.insert(Button, FontId::new(14.0, Proportional));
+        s.text_styles.insert(Small, FontId::new(12.0, Proportional));
+        s.text_styles.insert(Heading, FontId::new(17.0, Proportional));
+        s.spacing.item_spacing = vec2(6.0, 5.0);
+        s.spacing.button_padding = vec2(6.0, 2.0);
+    });
+}
+
+fn fmt_time(secs: f32) -> String {
+    let s = secs.max(0.0) as u32;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        setup_style(&cc.egui_ctx);
+        let mut cfg: Config = cc
+            .storage
+            .and_then(|s| eframe::get_value(s, "cfg"))
+            .unwrap_or_default();
+        cfg.migrate_eq();
+
+        let tracks: Vec<Track> = cache_path()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+
+        let cover_center = Arc::new(AtomicUsize::new(usize::MAX));
+        let (cover_tx, cover_rx) = spawn_cover_worker(cc.egui_ctx.clone(), cover_center.clone());
+        let white = cc.egui_ctx.load_texture(
+            "white",
+            rounded_white(),
+            TextureOptions::LINEAR,
+        );
+
+        let mut app = App {
+            audio: Audio::new(cfg.volume),
+            cfg,
+            tracks,
+            albums: vec![],
+            view: vec![],
+            search: Default::default(),
+            cf_pos: 0.0,
+            cf_target: 0,
+            scroll_acc: 0.0,
+            covers: HashMap::new(),
+            cover_tx,
+            cover_rx,
+            cover_center,
+            white,
+            ambient: HashMap::new(),
+            amb_cur: None,
+            amb_prev: None,
+            amb_t: 1.0,
+            amb_want: None,
+            amb_since: 0.0,
+            follow: false,
+            eq: eq::Curve::default(),
+            eq_open: false,
+            eq_drag: None,
+            list_at: None,
+            balance: Default::default(),
+            balance_wanted: false,
+            spectrum: Default::default(),
+            mini_since: None,
+            mini_vol: false,
+            mini_vol_hover: false,
+            tints: HashMap::new(),
+            tint: [ACCENT.r() as f32, ACCENT.g() as f32, ACCENT.b() as f32],
+            queue: vec![],
+            qi: 0,
+            fails: 0,
+            seek_drag: None,
+            rng: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(88172645463325252)
+                | 1,
+            last_title: String::new(),
+            scan: None,
+            show_settings: false,
+            settings_tab: 0,
+            editor: None,
+            status: String::new(),
+            pending_drop_art: None,
+        };
+        // folders passed on the command line are added as sources
+        for a in std::env::args().skip(1) {
+            let p = PathBuf::from(a);
+            if p.is_dir() && !app.cfg.folders.iter().any(|f| f.path == p) {
+                app.cfg.folders.push(Source { path: p, enabled: true });
+            }
+        }
+        app.drop_disabled_tracks();
+        let want = app.cfg.last_album.clone();
+        app.rebuild(Some(want));
+        app.cf_pos = app.cf_target as f32;
+        app.eq = app.cfg.eq2_default;
+        app.apply_eq();
+        win::attach(cc);
+        app.cfg.mini_size = [app.cfg.mini_size[0].min(app.cfg.mini_size[1]).max(120.0); 2];
+        if app.cfg.view == 2 {
+            win::set_mini(true);
+            cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+            cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(vec2(120.0, 120.0)));
+            // the restored size still counts the title bar, so set ours or the window grows on every start
+            let [w, h] = app.cfg.mini_size;
+            cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(w, h)));
+        }
+        if app.cfg.on_top {
+            cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+        }
+        app.start_scan(&cc.egui_ctx);
+        app
+    }
+
+    // ---- library -------------------------------------------------------
+
+    fn enabled_folders(&self) -> Vec<PathBuf> {
+        self.cfg.folders.iter().filter(|f| f.enabled).map(|f| f.path.clone()).collect()
+    }
+
+    fn drop_disabled_tracks(&mut self) {
+        let roots = self.enabled_folders();
+        self.tracks.retain(|t| roots.iter().any(|r| t.path.starts_with(r)));
+    }
+
+    fn current_album_key(&self) -> Option<String> {
+        self.view.get(self.cf_target).map(|&a| self.albums[a].key.clone())
+    }
+
+    /// Rebuild albums + filtered view, trying to stay on `keep` album.
+    fn rebuild(&mut self, keep: Option<String>) {
+        let keep = keep.or_else(|| self.current_album_key());
+        self.albums = build_albums(&self.tracks);
+        self.view = (0..self.albums.len()).collect();
+        self.refresh_search(); // results hold album indices
+        self.cf_target = keep
+            .and_then(|k| self.view.iter().position(|&a| self.albums[a].key == k))
+            .unwrap_or(0)
+            .min(self.view.len().saturating_sub(1));
+        self.cf_pos = self.cf_pos.min(self.view.len().saturating_sub(1) as f32);
+    }
+
+    fn start_scan(&mut self, ctx: &egui::Context) {
+        if self.scan.is_some() {
+            return;
+        }
+        let folders = self.enabled_folders();
+        if folders.is_empty() {
+            return;
+        }
+        let progress = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (p2, cache, ctx2) = (progress.clone(), self.tracks.clone(), ctx.clone());
+        std::thread::Builder::new()
+            .name("scan".into())
+            .spawn(move || {
+                let t = scan(&folders, cache, &p2);
+                let _ = tx.send(t);
+                ctx2.request_repaint();
+            })
+            .ok();
+        self.scan = Some(ScanJob { rx, progress });
+    }
+
+    fn save_cache(&self) {
+        if let Some(p) = cache_path() {
+            let data = self.tracks.clone();
+            std::thread::spawn(move || {
+                if let Some(d) = p.parent() {
+                    let _ = std::fs::create_dir_all(d);
+                }
+                if let Ok(b) = serde_json::to_vec(&data) {
+                    let _ = std::fs::write(p, b);
+                }
+            });
+        }
+    }
+
+    fn poll_scan(&mut self) {
+        let done = self.scan.as_ref().and_then(|s| s.rx.try_recv().ok());
+        if let Some(t) = done {
+            self.scan = None;
+            self.tracks = t;
+            self.rebuild(None);
+            self.save_cache();
+        }
+    }
+
+    // ---- covers --------------------------------------------------------
+
+    fn poll_covers(&mut self, ctx: &egui::Context) {
+        while let Ok(r) = self.cover_rx.try_recv() {
+            match r.image {
+                Some(img) => {
+                    let amb = ambient_image(&img);
+                    self.tints.insert(r.key.clone(), dominant_color(&img));
+                    self.ambient.insert(r.key.clone(), ctx.load_texture(format!("amb-{}", r.key), amb, TextureOptions::LINEAR));
+                    let h = ctx.load_texture(format!("cover-{}", r.key), img, TextureOptions::LINEAR);
+                    self.covers.insert(r.key, Cover::Tex(h));
+                }
+                None => {
+                    self.covers.insert(r.key, Cover::Missing);
+                }
+            }
+        }
+    }
+
+    fn ensure_covers(&mut self) {
+        if self.view.is_empty() {
+            return;
+        }
+        self.cover_center.store(self.view[self.cf_target.min(self.view.len() - 1)], Ordering::Relaxed);
+        let center = self.cf_pos.round() as i64;
+        for off in -8i64..=8 {
+            let vi = center + off;
+            if vi < 0 || vi as usize >= self.view.len() {
+                continue;
+            }
+            let ai = self.view[vi as usize];
+            let key = self.albums[ai].key.clone();
+            if self.covers.contains_key(&key) {
+                continue;
+            }
+            let paths = self.albums[ai].tracks.iter().take(3).map(|&t| self.tracks[t].path.clone()).collect();
+            self.covers.insert(key.clone(), Cover::Pending);
+            let _ = self.cover_tx.send(CoverRequest { album: ai, key, paths });
+        }
+        // evict far-away textures
+        if self.covers.len() > 40 {
+            let keep: std::collections::HashSet<String> = (-14i64..=14)
+                .filter_map(|o| {
+                    let vi = center + o;
+                    (vi >= 0 && (vi as usize) < self.view.len()).then(|| self.albums[self.view[vi as usize]].key.clone())
+                })
+                .collect();
+            self.covers.retain(|k, c| keep.contains(k) || matches!(c, Cover::Pending));
+        }
+    }
+
+    /// Glide the play button towards the cover of the playing song (or the selected album).
+    fn update_tint(&mut self, ctx: &egui::Context) {
+        let playing = self.queue.get(self.qi).filter(|_| self.audio.has_track()).map(album_key);
+        let key = playing.or_else(|| self.current_album_key());
+        let Some(key) = key else { return };
+        let c = match (self.tints.get(&key), self.covers.get(&key)) {
+            (Some(c), _) => *c,
+            (None, Some(Cover::Missing)) => ACCENT,
+            _ => return, // still loading
+        };
+        let goal = [c.r() as f32, c.g() as f32, c.b() as f32];
+        let k = 1.0 - (-ctx.input(|i| i.stable_dt).min(0.05) * 8.0).exp();
+        let mut moving = false;
+        for (v, g) in self.tint.iter_mut().zip(goal) {
+            if (g - *v).abs() < 1.0 {
+                *v = g;
+            } else {
+                *v += (g - *v) * k;
+                moving = true;
+            }
+        }
+        let now = u32::from_be_bytes([0, self.tint[0] as u8, self.tint[1] as u8, self.tint[2] as u8]);
+        if LIVE_ACCENT.swap(now, Ordering::Relaxed) != now {
+            ctx.global_style_mut(|s| {
+                s.visuals.selection.bg_fill = accent().linear_multiply(0.7);
+                s.visuals.hyperlink_color = accent_bright();
+            });
+        }
+        if moving {
+            ctx.request_repaint();
+        }
+    }
+
+    fn tex_for(&self, ai: usize) -> Option<TextureId> {
+        match self.covers.get(&self.albums[ai].key) {
+            Some(Cover::Tex(h)) => Some(h.id()),
+            _ => None,
+        }
+    }
+
+    // ---- playback ------------------------------------------------------
+
+    fn rand(&mut self) -> u64 {
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng = x;
+        x
+    }
+
+    fn play_album(&mut self, ai: usize, start: usize) {
+        let q: Vec<Track> = self.albums[ai].tracks.iter().map(|&t| self.tracks[t].clone()).collect();
+        self.follow = false;
+        self.queue = q;
+        self.qi = start.min(self.queue.len().saturating_sub(1));
+        self.fails = 0;
+        self.play_current();
+    }
+
+    fn shuffle_all(&mut self) {
+        let mut q: Vec<Track> = self
+            .view
+            .iter()
+            .flat_map(|&a| self.albums[a].tracks.iter().map(|&t| self.tracks[t].clone()).collect::<Vec<_>>())
+            .collect();
+        for i in (1..q.len()).rev() {
+            let j = (self.rand() % (i as u64 + 1)) as usize;
+            q.swap(i, j);
+        }
+        self.follow = true;
+        self.queue = q;
+        self.qi = 0;
+        self.fails = 0;
+        self.play_current();
+    }
+
+    fn play_current(&mut self) {
+        let Some(t) = self.queue.get(self.qi).cloned() else { return };
+        self.load_eq_for(&t);
+        self.balance_before(&t.path);
+        self.balance_wanted = true;
+        match self.audio.play_file(&t.path) {
+            Ok(()) => {
+                self.status.clear();
+                self.fails = 0;
+                if self.follow {
+                    self.follow_playing();
+                }
+            }
+            Err(e) => {
+                self.status = format!("{}: {}", t.title, e);
+                self.audio.stop();
+                self.fails += 1;
+                if self.fails < self.queue.len() && self.qi + 1 < self.queue.len() {
+                    self.qi += 1;
+                    self.play_current();
+                }
+            }
+        }
+    }
+
+    fn next(&mut self) {
+        if self.queue.is_empty() {
+            return;
+        }
+        if self.qi + 1 < self.queue.len() {
+            self.qi += 1;
+        } else if self.cfg.repeat == 1 {
+            self.qi = 0;
+        } else {
+            return;
+        }
+        self.play_current();
+    }
+
+    fn prev(&mut self) {
+        if self.queue.is_empty() {
+            return;
+        }
+        if self.audio.pos() > 3.0 || self.qi == 0 {
+            self.audio.seek(0.0);
+            return;
+        }
+        self.qi -= 1;
+        self.play_current();
+    }
+
+    fn toggle_pause(&mut self) {
+        if self.audio.has_track() {
+            let p = self.audio.is_paused();
+            self.audio.set_paused(!p);
+        } else if !self.queue.is_empty() {
+            self.play_current();
+        } else if let Some(&ai) = self.view.get(self.cf_target) {
+            self.play_album(ai, 0);
+        }
+    }
+
+    fn on_track_end(&mut self) {
+        match self.cfg.repeat {
+            2 => self.play_current(),
+            _ => {
+                if self.qi + 1 < self.queue.len() || self.cfg.repeat == 1 {
+                    self.next();
+                } else {
+                    self.audio.stop();
+                }
+            }
+        }
+    }
+
+    // ---- editing -------------------------------------------------------
+
+    fn open_editor(&mut self, ctx: &egui::Context, ai: usize, track: Option<usize>, album_scope: bool) {
+        let tracks: Vec<Track> = self.albums[ai].tracks.iter().map(|&t| self.tracks[t].clone()).collect();
+        // no song given: take the playing one if it is on this album
+        let playing = self.queue.get(self.qi).filter(|_| self.audio.has_track()).map(|t| &t.path);
+        let focus = match track {
+            Some(i) => self.tracks[i].clone(),
+            None => tracks.iter().find(|t| Some(&t.path) == playing).unwrap_or(&tracks[0]).clone(),
+        };
+        self.editor = Some(Editor::new(ctx, focus, tracks, album_scope));
+    }
+
+    fn start_save(&mut self, ctx: &egui::Context) {
+        let Some(ed) = self.editor.as_mut() else { return };
+        let targets: Vec<Track> = ed.targets().into_iter().cloned().collect();
+        let edit = TagEdit {
+            title: if ed.album_scope { None } else { ed.title.edit() },
+            track: if ed.album_scope { None } else { ed.track_no.num() },
+            artist: ed.artist.edit(),
+            album: ed.album.edit(),
+            album_artist: ed.album_artist.edit(),
+            genre: ed.genre.edit(),
+            year: ed.year.num(),
+            disc: ed.disc.num(),
+            art: ed.art.clone(),
+        };
+        let folder_art = match (&ed.art, ed.save_folder_cover) {
+            (ArtAction::Set { data, mime }, true) => Some((data.clone(), mime.clone())),
+            _ => None,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx2 = ctx.clone();
+        ed.saving = Some(rx);
+        ed.msg = "Saving...".into();
+        std::thread::spawn(move || {
+            let mut errors = vec![];
+            let mut updated = vec![];
+            for t in &targets {
+                match write_tags(&t.path, &edit) {
+                    Ok(()) => updated.push(read_track(&t.path)),
+                    Err(e) => errors.push(format!("{}: {e}", t.path.file_name().unwrap_or_default().to_string_lossy())),
+                }
+            }
+            if let (Some((d, m)), Some(dir)) = (folder_art, targets.first().and_then(|t| t.path.parent())) {
+                if let Err(e) = write_folder_cover(dir, &d, &m) {
+                    errors.push(format!("folder cover: {e}"));
+                }
+            }
+            let _ = tx.send(SaveDone { errors, updated });
+            ctx2.request_repaint();
+        });
+    }
+
+    fn poll_save(&mut self) {
+        let Some(ed) = self.editor.as_mut() else { return };
+        let Some(rx) = &ed.saving else { return };
+        let Ok(done) = rx.try_recv() else { return };
+        ed.saving = None;
+        let ok = done.errors.is_empty();
+        ed.msg = if ok { String::new() } else { done.errors.join("\n") };
+
+        // fold updated tracks back into the library
+        let mut touched: Vec<String> = vec![];
+        for u in &done.updated {
+            if let Some(slot) = self.tracks.iter_mut().find(|t| t.path == u.path) {
+                touched.push(album_key(slot));
+                touched.push(album_key(u));
+                *slot = u.clone();
+            }
+            for q in self.queue.iter_mut().filter(|q| q.path == u.path) {
+                *q = u.clone();
+            }
+        }
+        for k in &touched {
+            self.covers.remove(k);
+        }
+        let keep = done.updated.first().map(album_key);
+        self.rebuild(keep);
+        self.save_cache();
+        if ok {
+            self.editor = None;
+        }
+    }
+
+    // ---- UI pieces -----------------------------------------------------
+
+    fn handle_keys(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let (space, left, right, enter, up, down) = ctx.input(|i| {
+            (
+                i.key_pressed(Key::Space),
+                i.key_pressed(Key::ArrowLeft),
+                i.key_pressed(Key::ArrowRight),
+                i.key_pressed(Key::Enter),
+                i.key_pressed(Key::ArrowUp),
+                i.key_pressed(Key::ArrowDown),
+            )
+        });
+        let n = self.view.len();
+        if space {
+            self.toggle_pause();
+        }
+        if left && self.cf_target > 0 {
+            self.cf_target -= 1;
+        }
+        if right && self.cf_target + 1 < n {
+            self.cf_target += 1;
+        }
+        if enter {
+            if let Some(&ai) = self.view.get(self.cf_target) {
+                self.play_album(ai, 0);
+            }
+        }
+        if up || down {
+            let v = (self.audio.volume + if up { 0.05 } else { -0.05 }).clamp(0.0, 1.0);
+            self.user_volume(v);
+        }
+    }
+
+    fn top_bar(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - 190.0).clamp(80.0, 190.0);
+            self.search_box(ui, w);
+            if glass_button(ui, "List", self.cfg.show_list).on_hover_text("Show / hide track list").clicked() {
+                self.cfg.show_list = !self.cfg.show_list;
+            }
+            let (vi, tip) = if self.cfg.view == 0 {
+                (Icon::ViewArt, "Switch to big album art")
+            } else {
+                (Icon::ViewFlow, "Switch to cover flow")
+            };
+            if icon_button(ui, vi, false, false).on_hover_text(tip).clicked() {
+                let v = if self.cfg.view == 0 { 1 } else { 0 };
+                self.set_view(&ctx, v);
+            }
+            // right-aligned group: gear is always the right-most button
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let gear = icon_button(ui, Icon::Gear, false, false);
+                egui::Popup::menu(&gear).show(|ui| {
+                    ui.set_min_width(160.0);
+                    if ui.button("Tags & artwork...").clicked() {
+                        if let Some(&ai) = self.view.get(self.cf_target) {
+                            self.open_editor(&ctx, ai, None, true);
+                        }
+                        ui.close();
+                    }
+                    if ui.button("Equalizer...").clicked() {
+                        self.eq_open = true;
+                        ui.close();
+                    }
+                    let mut bal = self.cfg.balance;
+                    if ui.checkbox(&mut bal, "Balance output").on_hover_text(BALANCE_TIP).changed() {
+                        self.set_balance(bal, &ctx);
+                    }
+                    if ui.checkbox(&mut self.cfg.on_top, "Keep on top").changed() {
+                        let lvl = if self.cfg.on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
+                        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(lvl));
+                    }
+                    ui.separator();
+                    if ui.button("Options...").clicked() {
+                        self.show_settings = true;
+                        ui.close();
+                    }
+                });
+                if icon_button(ui, Icon::Collapse, false, false).on_hover_text("Collapse to mini player").clicked() {
+                    self.set_view(&ctx, 2);
+                }
+            });
+        });
+    }
+    fn coverflow(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let n = self.view.len();
+        let flat = self.cfg.view == 1;
+        let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+        if n == 0 {
+            let msg = if self.tracks.is_empty() && self.scan.is_none() {
+                "Open Settings to add your music folders"
+            } else if self.scan.is_some() {
+                "Scanning..."
+            } else {
+                "No music found in your folders"
+            };
+            painter.text(rect.center(), Align2::CENTER_CENTER, msg, FontId::proportional(14.0), DIM);
+            return;
+        }
+        let s = if flat {
+            (rect.height() * 0.92).min(rect.width() * 0.80).max(48.0)
+        } else {
+            (rect.height() * 0.62).min(rect.width() * 0.46).max(48.0)
+        };
+
+        // --- input
+        let mut dragging = false;
+        if resp.dragged() {
+            dragging = true;
+            self.cf_pos = (self.cf_pos - resp.drag_delta().x / (s * if flat { 1.08 } else { 0.22 })).clamp(0.0, (n - 1) as f32);
+            self.cf_target = self.cf_pos.round() as usize;
+        }
+        if resp.drag_stopped() {
+            self.cf_target = self.cf_pos.round() as usize;
+        }
+        if resp.hovered() {
+            let d = ctx.input(|i| i.smooth_scroll_delta);
+            self.scroll_acc += d.y + d.x;
+            while self.scroll_acc <= -30.0 {
+                self.scroll_acc += 30.0;
+                if self.cf_target + 1 < n {
+                    self.cf_target += 1;
+                }
+            }
+            while self.scroll_acc >= 30.0 {
+                self.scroll_acc -= 30.0;
+                self.cf_target = self.cf_target.saturating_sub(1);
+            }
+        }
+        self.cf_target = self.cf_target.min(n - 1);
+
+        // --- animate
+        if !dragging {
+            let dt = ctx.input(|i| i.stable_dt).min(0.05);
+            let diff = self.cf_target as f32 - self.cf_pos;
+            if diff.abs() < 0.002 {
+                self.cf_pos = self.cf_target as f32;
+            } else {
+                self.cf_pos += diff * (1.0 - (-dt * 11.0).exp());
+                ctx.request_repaint();
+            }
+        } else {
+            ctx.request_repaint();
+        }
+        self.ensure_covers();
+
+        // --- draw far -> near
+        let cy = if flat { rect.center().y } else { rect.top() + rect.height() * 0.44 };
+        let span = if flat { 2.0 } else { 5.0 };
+        let lo = (self.cf_pos - span).floor().max(0.0) as usize;
+        let hi = ((self.cf_pos + span).ceil() as usize).min(n - 1);
+        let mut order: Vec<usize> = (lo..=hi).collect();
+        let cp = self.cf_pos;
+        order.sort_by(|a, b| {
+            let da = (*a as f32 - cp).abs();
+            let db = (*b as f32 - cp).abs();
+            db.partial_cmp(&da).unwrap()
+        });
+        let mut hits: Vec<(usize, Rect)> = vec![];
+        for vi in order {
+            let ai = self.view[vi];
+            let d = vi as f32 - self.cf_pos;
+            let t = d.clamp(-1.0, 1.0);
+            let (cx, w, hl, hr, shade) = if flat {
+                let tt = d.abs().min(1.0);
+                let h = s * (1.0 - 0.08 * tt);
+                (rect.center().x + d * s * 1.08, h, h, h, (255.0 - 130.0 * tt) as u8)
+            } else {
+                let theta = t * 62f32.to_radians();
+                let cx = rect.center().x + t * s * 0.56 + (d - t) * s * 0.17;
+                let w = s * theta.cos();
+                let hc = s * (1.0 - 0.14 * t.abs());
+                let k = 0.13;
+                let (hl, hr) = (hc * (1.0 + k * theta.sin()), hc * (1.0 - k * theta.sin()));
+                (cx, w, hl, hr, (255.0 - 105.0 * t.abs()) as u8)
+            };
+            let (tex, solid) = match self.tex_for(ai) {
+                Some(t) => (t, None),
+                None => (self.white.id(), Some(placeholder_color(&self.albums[ai].key))),
+            };
+            draw_cover(&painter, tex, solid, cx - w / 2.0, cx + w / 2.0, cy, hl, hr, shade, !flat);
+            let r = Rect::from_min_max(
+                pos2(cx - w / 2.0, cy - hl.max(hr) / 2.0),
+                pos2(cx + w / 2.0, cy + hl.max(hr) / 2.0),
+            );
+            hits.push((vi, r));
+        }
+
+        // --- click
+        if resp.clicked() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                if let Some((vi, _)) = hits.iter().rev().find(|(_, r)| r.contains(p)) {
+                    let vi = *vi;
+                    if vi == self.cf_target {
+                        let ai = self.view[vi];
+                        let playing_this = self
+                            .queue
+                            .first()
+                            .zip(self.albums[ai].tracks.first())
+                            .map(|(q, &t)| q.path == self.tracks[t].path)
+                            .unwrap_or(false)
+                            && self.audio.has_track();
+                        if playing_this {
+                            self.toggle_pause();
+                        } else {
+                            self.play_album(ai, 0);
+                        }
+                    } else {
+                        self.cf_target = vi;
+                    }
+                }
+            }
+        }
+        // context menu on the cover
+        let mut menu_play = None;
+        let mut menu_edit = None;
+        resp.context_menu(|ui| {
+            if let Some(&ai) = self.view.get(self.cf_target) {
+                if ui.button("Play album").clicked() {
+                    menu_play = Some(ai);
+                    ui.close();
+                }
+                if ui.button("Edit album / artwork...").clicked() {
+                    menu_edit = Some(ai);
+                    ui.close();
+                }
+            }
+        });
+        if let Some(ai) = menu_play {
+            self.play_album(ai, 0);
+        }
+        if let Some(ai) = menu_edit {
+            self.open_editor(ctx, ai, None, true);
+        }
+    }
+
+    fn album_caption(&self, ui: &mut Ui) {
+        if let Some(&ai) = self.view.get(self.cf_target) {
+            let a = &self.albums[ai];
+            ui.vertical_centered(|ui| {
+                ui.add(egui::Label::new(egui::RichText::new(&a.name).strong().size(15.0)).truncate());
+                ui.add(egui::Label::new(egui::RichText::new(&a.artist).color(DIM).size(13.0)).truncate());
+            });
+        } else {
+            ui.add_space(30.0);
+        }
+    }
+
+    fn track_list(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let Some(&ai) = self.view.get(self.cf_target) else { return };
+        let ids: Vec<usize> = self.albums[ai].tracks.clone();
+        let playing_path = self
+            .audio
+            .has_track()
+            .then(|| self.queue.get(self.qi).map(|t| t.path.clone()))
+            .flatten();
+        let mut play: Option<usize> = None;
+        let mut edit: Option<usize> = None;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            for (n, &ti) in ids.iter().enumerate() {
+                let t = &self.tracks[ti];
+                let is_cur = playing_path.as_ref() == Some(&t.path);
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
+                if resp.hovered() {
+                    ui.painter().rect_filled(rect, 8.0, Color32::from_white_alpha(22));
+                }
+                if is_cur && self.list_at.as_ref() != Some(&t.path) {
+                    self.list_at = Some(t.path.clone());
+                    resp.scroll_to_me(Some(egui::Align::Center));
+                }
+                let col = if is_cur { accent_bright() } else { Color32::from_gray(215) };
+                let p = ui.painter();
+                let num = if t.track > 0 { t.track.to_string() } else { (n + 1).to_string() };
+                p.text(pos2(rect.left() + 22.0, rect.center().y), Align2::RIGHT_CENTER, num, FontId::proportional(13.0), DIM);
+                let time = fmt_time(t.secs as f32);
+                let tr = p.text(pos2(rect.right() - 6.0, rect.center().y), Align2::RIGHT_CENTER, time, FontId::proportional(13.0), DIM);
+                let x = rect.left() + 30.0;
+                elided(p, pos2(x, rect.center().y), &t.title, 14.0, col, tr.left() - 8.0 - x);
+                if resp.clicked() {
+                    play = Some(n);
+                }
+                resp.context_menu(|ui| {
+                    if ui.button("Play").clicked() {
+                        play = Some(n);
+                        ui.close();
+                    }
+                    if ui.button("Edit tags / artwork...").clicked() {
+                        edit = Some(ti);
+                        ui.close();
+                    }
+                });
+            }
+        });
+        if let Some(n) = play {
+            self.play_album(ai, n);
+        }
+        if let Some(ti) = edit {
+            self.open_editor(ctx, ai, Some(ti), false);
+        }
+    }
+
+    fn controls(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let cur = self.queue.get(self.qi).cloned().filter(|_| self.audio.has_track());
+        let (title, sub, dur) = match &cur {
+            Some(t) => (t.title.clone(), t.artist.clone(), t.secs as f32),
+            None => (
+                if self.status.is_empty() { "Nothing playing".to_string() } else { self.status.clone() },
+                String::new(),
+                0.0,
+            ),
+        };
+        // window title follows the song, handy in a taskbar
+        let wt = match (&cur, sub.is_empty()) {
+            (Some(_), false) => format!("{title} - {sub}"),
+            (Some(_), true) => title.clone(),
+            _ => "Vibes".into(),
+        };
+        if wt != self.last_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(wt.clone()));
+            self.last_title = wt;
+        }
+
+        // fixed height, so nothing jumps when a song starts
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
+        let at = |right: f32, size: egui::Vec2| Rect::from_min_size(pos2(row.right() - right - size.x, row.center().y - size.y / 2.0), size);
+        let (small, big) = (icon_size(Icon::Next, false), icon_size(Icon::Play, true));
+        let tint = Some(accent());
+        let r_next = at(0.0, small);
+        let r_play = at(small.x + 5.0, big);
+        let r_prev = at(small.x + big.x + 10.0, small);
+        if icon_button_at(ui, r_prev, Icon::Prev, None, "c_prev").clicked() {
+            self.prev();
+        }
+        let playing = self.audio.has_track() && !self.audio.is_paused();
+        if icon_button_at(ui, r_play, if playing { Icon::Pause } else { Icon::Play }, tint, "c_play").clicked() {
+            self.toggle_pause();
+        }
+        if icon_button_at(ui, r_next, Icon::Next, None, "c_next").clicked() {
+            self.next();
+        }
+        let tw = r_prev.left() - row.left() - 10.0;
+        let dy = if sub.is_empty() { 0.0 } else { 9.5 };
+        elided(ui.painter(), pos2(row.left(), row.center().y - dy), &title, 15.0, Color32::from_gray(245), tw);
+        if !sub.is_empty() {
+            elided(ui.painter(), pos2(row.left(), row.center().y + dy), &sub, 13.0, DIM, tw);
+        }
+
+        // seek bar
+        let pos = self.audio.pos();
+        let frac = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) } else { 0.0 };
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(fmt_time(pos)).small().color(DIM));
+            let w = ui.available_width() - 40.0;
+            let (rect, resp) = ui.allocate_exact_size(vec2(w.max(40.0), 16.0), Sense::click_and_drag());
+            let shown = self.seek_drag.unwrap_or(frac);
+            let track = Rect::from_center_size(rect.center(), vec2(rect.width(), 4.0));
+            let p = ui.painter();
+            p.rect_filled(track, 2.0, Color32::from_gray(50));
+            let fill = Rect::from_min_max(track.min, pos2(track.left() + track.width() * shown, track.bottom()));
+            p.rect_filled(fill, 2.0, accent_bright());
+            if resp.hovered() || resp.dragged() {
+                p.circle_filled(pos2(fill.right(), rect.center().y), 5.0, Color32::WHITE);
+            }
+            if resp.dragged() || resp.clicked() {
+                if let Some(pp) = resp.interact_pointer_pos() {
+                    self.seek_drag = Some(((pp.x - track.left()) / track.width()).clamp(0.0, 1.0));
+                }
+            }
+            if resp.drag_stopped() || resp.clicked() {
+                if let Some(f) = self.seek_drag.take() {
+                    if dur > 0.0 {
+                        self.audio.seek(f * dur);
+                    }
+                }
+            }
+            ui.label(egui::RichText::new(fmt_time(dur)).small().color(DIM));
+        });
+
+        // shuffle / repeat / volume
+        ui.horizontal(|ui| {
+            if icon_button(ui, Icon::Shuffle, false, false).on_hover_text("Shuffle the whole library").clicked() {
+                self.shuffle_all();
+            }
+            let (ric, tip) = match self.cfg.repeat {
+                1 => (Icon::Repeat, "Repeat: all"),
+                2 => (Icon::RepeatOne, "Repeat: one song"),
+                _ => (Icon::Repeat, "Repeat: off"),
+            };
+            if icon_button(ui, ric, false, self.cfg.repeat != 0).on_hover_text(tip).clicked() {
+                self.cfg.repeat = (self.cfg.repeat + 1) % 3;
+            }
+            if glass_button(ui, "EQ", self.eq_open).on_hover_text("Equalizer").clicked() {
+                self.eq_open = !self.eq_open;
+                self.show_settings = false;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let w = ui.available_width().min(190.0);
+                if let Some(v) = volume_bar(ui, self.audio.volume, w) {
+                    self.user_volume(v);
+                }
+            });
+        });
+    }
+
+    fn settings_page(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        const TABS: [&str; 4] = ["Folders", "Playback", "Window", "About"];
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(TABS[self.settings_tab]).size(18.0).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icon_button(ui, Icon::Close, false, false).on_hover_text("Close (Esc)").clicked() {
+                    self.show_settings = false;
+                }
+            });
+        });
+        ui.separator();
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(84.0);
+                for (i, t) in TABS.iter().enumerate() {
+                    let (rect, resp) = ui.allocate_exact_size(vec2(84.0, 28.0), Sense::click());
+                    let sel = self.settings_tab == i;
+                    let bg = if sel {
+                        accent().linear_multiply(0.7)
+                    } else if resp.hovered() {
+                        Color32::from_rgb(36, 36, 46)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    ui.painter().rect_filled(rect, 7.0, bg);
+                    ui.painter().text(
+                        pos2(rect.left() + 10.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        t,
+                        FontId::proportional(13.5),
+                        Color32::from_gray(235),
+                    );
+                    if resp.clicked() {
+                        self.settings_tab = i;
+                    }
+                }
+            });
+            ui.separator();
+            ui.vertical(|ui| match self.settings_tab {
+                0 => {
+                    let mut remove = None;
+                    for (i, f) in self.cfg.folders.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            if ui.checkbox(&mut f.enabled, "").changed() {
+                                changed = true;
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("Remove").clicked() {
+                                    remove = Some(i);
+                                }
+                                ui.add(egui::Label::new(f.path.to_string_lossy()).truncate());
+                            });
+                        });
+                    }
+                    if let Some(i) = remove {
+                        self.cfg.folders.remove(i);
+                        changed = true;
+                    }
+                    if self.cfg.folders.is_empty() {
+                        ui.label(egui::RichText::new("No folders yet.").color(DIM));
+                    }
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Add folder...").clicked() {
+                            if let Some(p) = rfd::FileDialog::new().set_title("Add a music folder").pick_folder() {
+                                if !self.cfg.folders.iter().any(|f| f.path == p) {
+                                    self.cfg.folders.push(Source { path: p, enabled: true });
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if ui.button("Rescan").clicked() {
+                            changed = true;
+                        }
+                    });
+                    if let Some(s) = &self.scan {
+                        ui.label(format!("Scanning... {} files", s.progress.load(Ordering::Relaxed)));
+                    } else {
+                        ui.label(
+                            egui::RichText::new(format!("{} tracks / {} albums", self.tracks.len(), self.albums.len()))
+                                .color(DIM),
+                        );
+                    }
+                }
+                1 => {
+                    ui.label("When an album ends");
+                    ui.radio_value(&mut self.cfg.repeat, 0, "Stop");
+                    ui.radio_value(&mut self.cfg.repeat, 1, "Repeat the album / queue");
+                    ui.radio_value(&mut self.cfg.repeat, 2, "Repeat the song");
+                    ui.add_space(8.0);
+                    ui.label("Volume");
+                    let mut bal = self.cfg.balance;
+                    if ui.checkbox(&mut bal, "Balance output").changed() {
+                        self.set_balance(bal, ctx);
+                    }
+                    ui.label(egui::RichText::new(BALANCE_TIP).small().color(DIM));
+                    let mut v = self.audio.volume;
+                    if ui.add(egui::Slider::new(&mut v, 0.0..=1.0)).changed() {
+                        self.user_volume(v);
+                    }
+                }
+                2 => {
+                    if ui.checkbox(&mut self.cfg.on_top, "Keep window on top").changed() {
+                        let lvl = if self.cfg.on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
+                        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(lvl));
+                    }
+                    ui.checkbox(&mut self.cfg.show_list, "Show track list");
+                }
+                _ => {
+                    ui.label(egui::RichText::new("Vibes").strong());
+                    ui.label(egui::RichText::new("A tiny music player.").color(DIM));
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("Space  play / pause\nLeft / Right  browse albums\nEnter  play album\nUp / Down  volume").color(DIM));
+                }
+            });
+        });
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.show_settings = false;
+        }
+        if changed {
+            self.drop_disabled_tracks();
+            self.rebuild(None);
+            self.start_scan(ctx);
+        }
+    }
+    fn editor_window(&mut self, ctx: &egui::Context) {
+        let Some(mut ed) = self.editor.take() else { return };
+        let mut win_open = true;
+        let mut open = true;
+        let mut do_save = false;
+        let busy = ed.saving.is_some();
+        let n_album = ed.album_tracks.len();
+        egui::Window::new("Edit tags & artwork").open(&mut win_open).collapsible(false).default_width(420.0).show(ctx, |ui| {
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.horizontal(|ui| {
+                    let mut scope = ed.album_scope;
+                    ui.selectable_value(&mut scope, false, "This song");
+                    ui.selectable_value(&mut scope, true, format!("Whole album ({n_album} songs)"));
+                    if scope != ed.album_scope {
+                        ed.album_scope = scope;
+                        ed.reset_fields();
+                        ed.load_current_art(ctx);
+                    }
+                });
+                ui.separator();
+                ui.horizontal_top(|ui| {
+                    // artwork, with its buttons beside it
+                        let size = vec2(128.0, 128.0);
+                        let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+                        match &ed.art_tex {
+                            Some(t) => {
+                                ui.painter().image(
+                                    t.id(),
+                                    r,
+                                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                            }
+                            None => {
+                                ui.painter().rect_filled(r, 4.0, Color32::from_rgb(30, 30, 38));
+                                ui.painter().text(r.center(), Align2::CENTER_CENTER, "No art", FontId::proportional(14.0), DIM);
+                            }
+                        }
+                        ui.painter().rect_stroke(r, 4.0, Stroke::new(1.0, Color32::from_gray(60)), egui::StrokeKind::Inside);
+                    ui.vertical(|ui| {
+                        if ui.button("Choose image...").clicked() {
+                            if let Some(p) = rfd::FileDialog::new()
+                                .add_filter("Images", &["jpg", "jpeg", "png", "webp", "bmp", "gif"])
+                                .pick_file()
+                            {
+                                match std::fs::read(&p) {
+                                    Ok(b) => ed.set_art(ctx, b),
+                                    Err(e) => ed.msg = e.to_string(),
+                                }
+                            }
+                        }
+                        if ui.button("Paste image").on_hover_text("Paste an image from the clipboard").clicked() {
+                            match arboard::Clipboard::new().and_then(|mut c| c.get_image()) {
+                                Ok(img) => {
+                                    let mut png = Vec::new();
+                                    if let Some(buf) =
+                                        image::RgbaImage::from_raw(img.width as u32, img.height as u32, img.bytes.into_owned())
+                                    {
+                                        let _ = buf.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png);
+                                        ed.set_art(ctx, png);
+                                    }
+                                }
+                                Err(_) => ed.msg = "No image on the clipboard".into(),
+                            }
+                        }
+                        if ui.button("Remove art").clicked() {
+                            ed.art = ArtAction::Remove;
+                            ed.art_tex = None;
+                            ed.art_note = "Art will be removed".into();
+                        }
+                        ui.label(egui::RichText::new("...or drop an image\nonto the window").small().color(DIM));
+                        ui.label(egui::RichText::new(&ed.art_note).small().color(accent_bright()));
+                    });
+                });
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                        egui::Grid::new("fields").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+                            let album_scope = ed.album_scope;
+                            if !album_scope {
+                                field_row(ui, "Title", &mut ed.title);
+                            }
+                            field_row(ui, "Artist", &mut ed.artist);
+                            field_row(ui, "Album", &mut ed.album);
+                            field_row(ui, "Album artist", &mut ed.album_artist);
+                            field_row(ui, "Genre", &mut ed.genre);
+                            field_row(ui, "Year", &mut ed.year);
+                            if !album_scope {
+                                field_row(ui, "Track #", &mut ed.track_no);
+                            }
+                            field_row(ui, "Disc #", &mut ed.disc);
+                        });
+                        ui.add_space(4.0);
+                        ui.checkbox(&mut ed.save_folder_cover, "Also save new art as cover.jpg in the folder");
+                });
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!busy, egui::Button::new("Save")).clicked() {
+                    do_save = true;
+                }
+                if ui.add_enabled(!busy, egui::Button::new("Cancel")).clicked() {
+                    open = false;
+                }
+                if busy {
+                    ui.spinner();
+                }
+                if !ed.msg.is_empty() {
+                    ui.label(egui::RichText::new(&ed.msg).color(if busy { DIM } else { ACCENT }));
+                }
+            });
+        });
+        // dropped images
+        if let Some(b) = self.pending_drop_art.take() {
+            ed.set_art(ctx, b);
+        }
+        if do_save {
+            self.editor = Some(ed);
+            self.start_save(ctx);
+        } else if open && win_open {
+            self.editor = Some(ed);
+        }
+    }
+
+    fn handle_drops(&mut self, ctx: &egui::Context) {
+        let files = ctx.input(|i| i.raw.dropped_files.clone());
+        for f in files {
+            let p = f.path().to_path_buf();
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            if !["jpg", "jpeg", "png", "webp", "bmp", "gif"].contains(&ext.as_str()) {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&p) else { continue };
+            if self.editor.is_none() {
+                // dropping an image on the main window = set art for the selected album
+                if let Some(&ai) = self.view.get(self.cf_target) {
+                    self.open_editor(ctx, ai, None, true);
+                }
+            }
+            self.pending_drop_art = Some(bytes);
+        }
+    }
+}
+
+fn field_row(ui: &mut Ui, label: &str, f: &mut Field) {
+    ui.label(label);
+    let hint = if f.mixed { "(different per song)" } else { "" };
+    ui.add(egui::TextEdit::singleline(&mut f.text).hint_text(hint).desired_width((ui.ctx().content_rect().width() - 140.0).clamp(150.0, 320.0)));
+    ui.end_row();
+}
+
+fn placeholder_color(key: &str) -> Color32 {
+    let mut h: u32 = 2166136261;
+    for b in key.bytes() {
+        h = (h ^ b as u32).wrapping_mul(16777619);
+    }
+    let hue = (h % 360) as f32 / 360.0;
+    egui::ecolor::Hsva::new(hue, 0.45, 0.45, 1.0).into()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_cover(
+    painter: &egui::Painter,
+    tex: TextureId,
+    solid: Option<Color32>,
+    x_l: f32,
+    x_r: f32,
+    cy: f32,
+    h_l: f32,
+    h_r: f32,
+    shade: u8,
+    reflect: bool,
+) {
+    const N: usize = 12;
+    let mut mesh = egui::Mesh::with_texture(tex);
+    let mut refl = egui::Mesh::with_texture(tex);
+    let base = |t: f32| -> Color32 {
+        match solid {
+            Some(c) => {
+                let m = 0.75 + 0.25 * t;
+                let s = shade as f32 / 255.0 * m;
+                Color32::from_rgb((c.r() as f32 * s) as u8, (c.g() as f32 * s) as u8, (c.b() as f32 * s) as u8)
+            }
+            None => Color32::from_gray(shade),
+        }
+    };
+    for k in 0..=N {
+        let t = k as f32 / N as f32;
+        let x = x_l + (x_r - x_l) * t;
+        let h = h_l + (h_r - h_l) * t;
+        let (top, bot) = (cy - h / 2.0, cy + h / 2.0);
+        let col = base(t);
+        let (u, v0, v1) = (t, 0.0, 1.0);
+        let i = mesh.vertices.len() as u32;
+        mesh.vertices.push(egui::epaint::Vertex { pos: pos2(x, top), uv: pos2(u, v0), color: col });
+        mesh.vertices.push(egui::epaint::Vertex { pos: pos2(x, bot), uv: pos2(u, v1), color: col });
+        if k > 0 {
+            mesh.indices.extend_from_slice(&[i - 2, i - 1, i, i - 1, i + 1, i]);
+        }
+        // reflection
+        let rh = h * 0.42;
+        let a0 = 85u32;
+        let g = |c: u8| (c as u32 * a0 / 255) as u8;
+        let c0 = Color32::from_rgba_premultiplied(g(col.r()), g(col.g()), g(col.b()), a0 as u8);
+        let (rv0, rv1) = (1.0, 0.58);
+        let j = refl.vertices.len() as u32;
+        refl.vertices.push(egui::epaint::Vertex { pos: pos2(x, bot + 2.0), uv: pos2(u, rv0), color: c0 });
+        refl.vertices.push(egui::epaint::Vertex { pos: pos2(x, bot + 2.0 + rh), uv: pos2(u, rv1), color: Color32::TRANSPARENT });
+        if k > 0 {
+            refl.indices.extend_from_slice(&[j - 2, j - 1, j, j - 1, j + 1, j]);
+        }
+    }
+    if reflect {
+        painter.add(Shape::mesh(refl));
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+// ------------------------------------------------------------------ liquid-glass helpers
+
+fn glass_frame(radius: u8) -> egui::Frame {
+    egui::Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(26, 26, 38, 118))
+        .stroke(Stroke::new(1.0, Color32::from_white_alpha(EDGE)))
+        .corner_radius(egui::CornerRadius::same(radius))
+        .inner_margin(egui::Margin::symmetric(12, 6))
+        .outer_margin(egui::Margin::symmetric(8, 5))
+}
+
+/// One line of text, vertically centred on `left_center`, cut with "..." when it is too long.
+fn elided(p: &egui::Painter, left_center: Pos2, text: &str, size: f32, col: Color32, max_w: f32) {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), FontId::proportional(size), col);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_w.max(10.0));
+    let g = p.layout_job(job);
+    p.galley(left_center - vec2(0.0, g.size().y / 2.0), g, col);
+}
+
+/// Speaker with as many waves as it is loud.
+fn speaker(p: &egui::Painter, c: Pos2, v: f32, col: Color32) {
+    p.rect_filled(Rect::from_min_max(c + vec2(-6.0, -2.5), c + vec2(-2.0, 2.5)), 1.0, col);
+    p.add(Shape::convex_polygon(vec![c + vec2(-3.5, -2.0), c + vec2(1.0, -6.0), c + vec2(1.0, 6.0), c + vec2(-3.5, 2.0)], col, Stroke::NONE));
+    for (r, min) in [(4.0, 0.01), (7.5, 0.5)] {
+        if v >= min {
+            let mut arc = vec![];
+            arc_pts(&mut arc, c + vec2(0.5, 0.0), r, -42.0, 42.0);
+            p.add(Shape::line(arc, Stroke::new(1.5, col)));
+        }
+    }
+}
+
+/// Volume in a pill as tall as the buttons next to it.
+fn volume_bar(ui: &mut Ui, v: f32, width: f32) -> Option<f32> {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click_and_drag());
+    let t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || resp.dragged(), 0.14);
+    let p = ui.painter();
+    glass_pill(p, rect, 14.0, 0.0, None);
+    let (c, col) = (pos2(rect.left() + 18.0, rect.center().y), Color32::from_gray(225));
+    speaker(p, c, v, col);
+    let track = Rect::from_min_max(pos2(rect.left() + 36.0, c.y - 2.0), pos2(rect.right() - 16.0, c.y + 2.0));
+    let x = track.left() + track.width() * v;
+    p.rect_filled(track, 2.0, Color32::from_white_alpha(40));
+    p.rect_filled(Rect::from_min_max(track.min, pos2(x, track.bottom())), 2.0, col);
+    p.circle_filled(pos2(x, c.y), 5.0 + t, Color32::WHITE);
+    let pos = resp.interact_pointer_pos().filter(|_| resp.dragged() || resp.clicked());
+    let new = pos.map(|pp| ((pp.x - track.left()) / track.width()).clamp(0.0, 1.0));
+    resp.on_hover_text(format!("Volume {:.0}%", v * 100.0));
+    new
+}
+
+fn glass_pill(p: &egui::Painter, rect: Rect, radius: f32, t: f32, tint: Option<Color32>) {
+    let lerp = |a: f32, b: f32| a + (b - a) * t;
+    let fill = match tint {
+        Some(c) => Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), lerp(175.0, 235.0) as u8),
+        // plain glass picks up the cover colour on hover
+        None => {
+            let a = accent_bright();
+            let mix = |v: u8| lerp(255.0, v as f32) as u8;
+            Color32::from_rgba_unmultiplied(mix(a.r()), mix(a.g()), mix(a.b()), lerp(24.0, 100.0) as u8)
+        }
+    };
+    p.rect_filled(rect, radius, fill);
+    p.rect_stroke(rect, radius, Stroke::new(1.0, Color32::from_white_alpha(EDGE)), egui::StrokeKind::Inside);
+}
+
+/// The colour that stands out most on a cover, toned so white symbols stay readable on it.
+fn dominant_color(img: &egui::ColorImage) -> Color32 {
+    const BINS: usize = 24;
+    let mut bins = [[0f32; 4]; BINS]; // weight, weighted r, g, b
+    let mut n = 0f32;
+    for c in img.pixels().iter().step_by(7).filter(|c| c.a() > 200) {
+        n += 1.0;
+        let h = egui::ecolor::Hsva::from(*c);
+        if h.s < 0.2 || h.v < 0.12 {
+            continue;
+        }
+        let w = h.s * h.v;
+        let b = &mut bins[(h.h * BINS as f32) as usize % BINS];
+        for (slot, v) in b.iter_mut().zip([1.0, c.r() as f32, c.g() as f32, c.b() as f32]) {
+            *slot += w * v;
+        }
+    }
+    // neighbouring hues count together
+    let sum = |i: usize| -> [f32; 4] {
+        std::array::from_fn(|k| bins[(i + BINS - 1) % BINS][k] + bins[i][k] + bins[(i + 1) % BINS][k])
+    };
+    let best = (0..BINS).map(sum).max_by(|a, b| a[0].total_cmp(&b[0])).unwrap_or_default();
+    if best[0] < n * 0.01 {
+        return Color32::from_gray(112); // black and white cover
+    }
+    let avg = Color32::from_rgb((best[1] / best[0]) as u8, (best[2] / best[0]) as u8, (best[3] / best[0]) as u8);
+    let mut h = egui::ecolor::Hsva::from(avg);
+    h.s = h.s.clamp(0.45, 0.85);
+    h.v = 0.8;
+    // yellow and cyan look much brighter than blue at the same value
+    let lum = |c: Color32| 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
+    while lum(h.into()) > 135.0 {
+        h.v *= 0.94;
+    }
+    h.into()
+}
+
+fn glass_button(ui: &mut Ui, text: &str, active: bool) -> Response {
+    let col = if active { Color32::WHITE } else { Color32::from_gray(225) };
+    let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(14.0), col);
+    let size = vec2(galley.size().x + 22.0, 28.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.14);
+    glass_pill(ui.painter(), rect, 14.0, t, active.then_some(accent()));
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, col);
+    resp
+}
+
+/// 8x8 average-colour image; stretched with linear filtering it makes a soft blurred backdrop.
+fn ambient_image(img: &egui::ColorImage) -> egui::ColorImage {
+    const N: usize = 8;
+    let [w, h] = img.size();
+    let mut acc = [[0f32; 4]; N * N];
+    for y in 0..h {
+        for x in 0..w {
+            let c = img.pixels()[y * w + x];
+            if c.a() < 200 {
+                continue;
+            }
+            let i = (y * N / h) * N + (x * N / w);
+            acc[i][0] += c.r() as f32;
+            acc[i][1] += c.g() as f32;
+            acc[i][2] += c.b() as f32;
+            acc[i][3] += 1.0;
+        }
+    }
+    let px: Vec<Color32> = acc
+        .iter()
+        .map(|a| {
+            if a[3] > 0.0 {
+                Color32::from_rgb((a[0] / a[3]) as u8, (a[1] / a[3]) as u8, (a[2] / a[3]) as u8)
+            } else {
+                Color32::from_gray(30)
+            }
+        })
+        .collect();
+    egui::ColorImage::new([N, N], px)
+}
+
+// ------------------------------------------------------------------ icons
+
+#[derive(Clone, Copy, PartialEq)]
+enum Icon {
+    Prev,
+    Play,
+    Pause,
+    Next,
+    Shuffle,
+    Repeat,
+    RepeatOne,
+    Gear,
+    ViewArt,
+    ViewFlow,
+    Collapse,
+    Expand,
+    Close,
+    Volume(f32),
+}
+
+fn icon_size(icon: Icon, big: bool) -> egui::Vec2 {
+    match icon {
+        Icon::Gear | Icon::ViewArt | Icon::ViewFlow | Icon::Collapse | Icon::Expand | Icon::Close => vec2(34.0, 30.0),
+        Icon::Shuffle | Icon::Repeat | Icon::RepeatOne => vec2(42.0, 30.0),
+        _ if big => vec2(50.0, 38.0),
+        _ => vec2(40.0, 34.0),
+    }
+}
+
+fn icon_button(ui: &mut Ui, icon: Icon, big: bool, active: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(icon_size(icon, big), Sense::click());
+    paint_icon_button(ui.painter(), rect, &resp, icon, active.then_some(accent()));
+    resp
+}
+
+fn icon_button_at(ui: &mut Ui, rect: Rect, icon: Icon, tint: Option<Color32>, salt: &str) -> Response {
+    let resp = ui.interact(rect, ui.scope_id().with(salt), Sense::click());
+    paint_icon_button(ui.painter(), rect, &resp, icon, tint);
+    resp
+}
+
+fn round_line(p: &egui::Painter, pts: Vec<Pos2>, w: f32, col: Color32) {
+    if let (Some(a), Some(b)) = (pts.first().copied(), pts.last().copied()) {
+        p.circle_filled(a, w / 2.0, col);
+        p.circle_filled(b, w / 2.0, col);
+    }
+    p.add(Shape::line(pts, Stroke::new(w, col)));
+}
+
+fn chevron(p: &egui::Painter, tip: Pos2, dir: f32, sz: f32, w: f32, col: Color32) {
+    round_line(p, vec![tip + vec2(-dir * sz, -sz), tip, tip + vec2(-dir * sz, sz)], w, col);
+}
+
+fn arc_pts(out: &mut Vec<Pos2>, c: Pos2, r: f32, a0: f32, a1: f32) {
+    const N: usize = 10;
+    for i in 0..=N {
+        let a = (a0 + (a1 - a0) * i as f32 / N as f32).to_radians();
+        out.push(c + vec2(a.cos(), a.sin()) * r);
+    }
+}
+
+fn paint_icon_button(p: &egui::Painter, rect: Rect, resp: &Response, icon: Icon, tint: Option<Color32>) {
+    let t = p.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.14);
+    glass_pill(p, rect.shrink(1.0), rect.height() / 2.0 - 1.0, t, tint);
+    let col = if tint.is_some() { Color32::WHITE } else { Color32::from_gray(238) };
+    let c = rect.center();
+    // glyph scale: icons are drawn on a ~20px grid, then scaled to sit comfortably inside the pill
+    let k = match icon {
+        Icon::Play | Icon::Pause => 0.82,
+        Icon::Prev | Icon::Next => 0.74,
+        Icon::Shuffle | Icon::Repeat | Icon::RepeatOne => 0.8,
+        _ => 0.86,
+    };
+    let v = |x: f32, y: f32| vec2(x * k, y * k);
+    let pt = |x: f32, y: f32| c + vec2(x * k, y * k);
+    let w = 2.0 * k.max(0.8);
+    let tri = |cx: f32, dir: f32, sz: f32| -> Shape {
+        Shape::convex_polygon(
+            vec![
+                pt(cx - dir * sz * 0.5, -sz * 0.62),
+                pt(cx - dir * sz * 0.5, sz * 0.62),
+                pt(cx + dir * sz * 0.6, 0.0),
+            ],
+            col,
+            Stroke::new(2.2 * k, col), // stroke on a filled polygon gives soft rounded corners
+        )
+    };
+    match icon {
+        Icon::Volume(level) => speaker(p, c - vec2(1.0, 0.0), level, col),
+        Icon::Play => {
+            p.add(tri(1.0, 1.0, 12.0));
+        }
+        Icon::Pause => {
+            p.rect_filled(Rect::from_center_size(pt(-4.4, 0.0), v(4.4, 15.0)), 2.0 * k, col);
+            p.rect_filled(Rect::from_center_size(pt(4.4, 0.0), v(4.4, 15.0)), 2.0 * k, col);
+        }
+        Icon::Next => {
+            p.add(tri(-2.5, 1.0, 10.0));
+            p.rect_filled(Rect::from_center_size(pt(6.5, 0.0), v(3.0, 12.0)), 1.5 * k, col);
+        }
+        Icon::Prev => {
+            p.add(tri(2.5, -1.0, 10.0));
+            p.rect_filled(Rect::from_center_size(pt(-6.5, 0.0), v(3.0, 12.0)), 1.5 * k, col);
+        }
+        Icon::Shuffle => {
+            let st = Stroke::new(w, col);
+            let b = |pts: [Pos2; 4]| {
+                p.add(egui::epaint::CubicBezierShape::from_points_stroke(pts, false, Color32::TRANSPARENT, st));
+            };
+            let (x0, x1, dy) = (-8.0, 6.0, 4.5);
+            b([pt(x0, dy), pt(-0.5, dy), pt(0.5, -dy), pt(x1, -dy)]);
+            b([pt(x0, -dy), pt(-0.5, -dy), pt(0.5, dy), pt(x1, dy)]);
+            p.circle_filled(pt(x0, dy), w / 2.0, col);
+            p.circle_filled(pt(x0, -dy), w / 2.0, col);
+            chevron(p, pt(x1 + 3.0, -dy), 1.0, 3.4 * k, w, col);
+            chevron(p, pt(x1 + 3.0, dy), 1.0, 3.4 * k, w, col);
+        }
+        Icon::Repeat | Icon::RepeatOne => {
+            // two arrows chasing each other around a rounded loop
+            for s in [-1.0f32, 1.0] {
+                let (x, y, r) = (8.5, 5.0, 4.0);
+                let mut pts = vec![pt(s * x, s * -0.5), pt(s * x, s * (y - r))];
+                for i in 0..=8 {
+                    let a = (i as f32 * 90.0 / 8.0).to_radians();
+                    pts.push(pt(s * (x - r + r * a.cos()), s * (y - r + r * a.sin())));
+                }
+                let tip = pt(s * -6.5, s * y);
+                pts.push(tip);
+                round_line(p, pts, w, col);
+                chevron(p, tip, -s, 3.2 * k, w, col);
+            }
+            if icon == Icon::RepeatOne {
+                p.text(c + vec2(0.0, 0.5), Align2::CENTER_CENTER, "1", FontId::proportional(9.5 * k + 1.0), col);
+            }
+        }
+        Icon::Gear => {
+            let mut pts = vec![];
+            for i in 0..8 {
+                for (da, r) in [(-13.5f32, 6.5f32), (-8.0, 9.0), (8.0, 9.0), (13.5, 6.5)] {
+                    let a = (i as f32 * 45.0 + da).to_radians();
+                    pts.push(c + vec2(a.cos(), a.sin()) * r * k);
+                }
+            }
+            p.add(Shape::closed_line(pts, Stroke::new(1.6, col)));
+            p.circle_stroke(c, 2.9 * k, Stroke::new(1.6, col));
+        }
+        Icon::ViewArt => {
+            p.rect_stroke(Rect::from_center_size(c, v(14.0, 14.0)), 3.5 * k, Stroke::new(w, col), egui::StrokeKind::Middle);
+        }
+        Icon::ViewFlow => {
+            p.rect_filled(Rect::from_center_size(c, v(8.0, 13.0)), 2.2 * k, col);
+            p.rect_filled(Rect::from_center_size(pt(-7.5, 0.0), v(3.2, 9.0)), 1.4 * k, col.gamma_multiply(0.7));
+            p.rect_filled(Rect::from_center_size(pt(7.5, 0.0), v(3.2, 9.0)), 1.4 * k, col.gamma_multiply(0.7));
+        }
+        Icon::Collapse => {
+            for s in [-1.0f32, 1.0] {
+                let tip = pt(s * 1.5, s * 1.5);
+                round_line(p, vec![pt(s * 7.0, s * 7.0), tip], w, col);
+                round_line(p, vec![tip + v(s * 4.8, 0.0), tip, tip + v(0.0, s * 4.8)], w, col);
+            }
+        }
+        Icon::Expand => {
+            for s in [-1.0f32, 1.0] {
+                let tip = pt(s * 7.0, s * 7.0);
+                round_line(p, vec![pt(s * 1.5, s * 1.5), tip], w, col);
+                round_line(p, vec![tip - v(s * 4.8, 0.0), tip, tip - v(0.0, s * 4.8)], w, col);
+            }
+        }
+        Icon::Close => {
+            round_line(p, vec![pt(-5.0, -5.0), pt(5.0, 5.0)], w, col);
+            round_line(p, vec![pt(-5.0, 5.0), pt(5.0, -5.0)], w, col);
+        }
+    }
+}
+
+
+// ------------------------------------------------------------------ view modes
+
+impl App {
+    fn set_view(&mut self, ctx: &egui::Context, v: u8) {
+        use egui::ViewportCommand as C;
+        let from_mini = self.cfg.view == 2;
+        let size = ctx.input(|i| i.viewport().inner_rect).map(|r| [r.width(), r.height()]);
+        if v == 2 && !from_mini {
+            if let Some(s) = size {
+                self.cfg.normal_size = s;
+            }
+            self.show_settings = false;
+            if self.audio.has_track() {
+                self.follow_playing();
+            }
+            win::set_mini(true);
+            ctx.send_viewport_cmd(C::Decorations(false));
+            ctx.send_viewport_cmd(C::MinInnerSize(vec2(120.0, 120.0)));
+            ctx.send_viewport_cmd(C::InnerSize(vec2(self.cfg.mini_size[0], self.cfg.mini_size[1])));
+        } else if v != 2 && from_mini {
+            if let Some(s) = size {
+                self.cfg.mini_size = [s[0].min(s[1]); 2];
+            }
+            win::set_mini(false);
+            ctx.send_viewport_cmd(C::Decorations(true));
+            ctx.send_viewport_cmd(C::MinInnerSize(vec2(300.0, 280.0)));
+            ctx.send_viewport_cmd(C::InnerSize(vec2(self.cfg.normal_size[0], self.cfg.normal_size[1])));
+        }
+        self.cfg.view = v;
+        self.mini_since = None;
+        if v < 2 {
+            self.cfg.last_full = v;
+        }
+    }
+
+    /// Point the coverflow at the album of the song that is playing.
+    fn follow_playing(&mut self) {
+        let Some(t) = self.queue.get(self.qi) else { return };
+        let key = album_key(t);
+        if let Some(vp) = self.view.iter().position(|&a| self.albums[a].key == key) {
+            self.cf_target = vp;
+        }
+    }
+
+    fn paint_ambient(&mut self, ui: &Ui, ctx: &egui::Context) {
+        let rect = ui.max_rect();
+        let p = ui.painter();
+        p.rect_filled(rect, 0.0, BG);
+        let now = ctx.input(|i| i.time);
+        let key = self.current_album_key();
+        if key != self.amb_want {
+            self.amb_want = key;
+            self.amb_since = now;
+        }
+        if self.amb_want != self.amb_cur {
+            // wait until browsing settles so flicking through hundreds of albums doesn't strobe the backdrop
+            let wait = if self.amb_cur.is_none() { 0.0 } else { 0.25 };
+            let left = wait - (now - self.amb_since);
+            if left <= 0.0 {
+                self.amb_prev = self.amb_cur.take();
+                self.amb_cur = self.amb_want.clone();
+                self.amb_t = 0.0;
+            } else {
+                ctx.request_repaint_after(Duration::from_secs_f64(left));
+            }
+        }
+        if self.amb_t < 1.0 {
+            let dt = ctx.input(|i| i.stable_dt).min(0.05);
+            self.amb_t = (self.amb_t + dt / 0.45).min(1.0);
+            ctx.request_repaint();
+        }
+        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        let tint = Color32::from_gray(185);
+        if self.amb_t < 1.0 {
+            if let Some(t) = self.amb_prev.as_ref().and_then(|k| self.ambient.get(k)) {
+                p.image(t.id(), rect, uv, tint);
+            }
+        }
+        if let Some(t) = self.amb_cur.as_ref().and_then(|k| self.ambient.get(k)) {
+            p.image(t.id(), rect, uv, tint.gamma_multiply(self.amb_t));
+        }
+        p.rect_filled(rect, 0.0, Color32::from_black_alpha(62));
+    }
+
+    fn mini_view(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let full = ui.max_rect();
+        // remember the size once a switch to or start in mini mode has settled
+        let now = ctx.input(|i| i.time);
+        if self.mini_since.is_none() {
+            self.mini_since = Some(now);
+        }
+        if self.mini_since.is_some_and(|s| now - s > 1.0) {
+            let side = full.width().min(full.height());
+            self.cfg.mini_size = [side, side];
+            // dragging keeps it square; this catches anything else that changes the size
+            if (full.width() - full.height()).abs() > 1.5 && !ctx.input(|i| i.pointer.any_down()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(side, side)));
+                self.mini_since = Some(now);
+            }
+        }
+        let resp = ui.allocate_rect(full, Sense::click_and_drag());
+        // borderless window: provide our own resize handles along the edges
+        let edge = ctx.pointer_hover_pos().and_then(|p| {
+            let g = 7.0;
+            let (mut l, mut r, mut t, mut b) =
+                (p.x - full.left() < g, full.right() - p.x < g, p.y - full.top() < g, full.bottom() - p.y < g);
+            // corners follow the rounded cover: anything along the arc grabs the corner
+            let rad = (full.width().min(full.height()) * 0.055).max(14.0);
+            let inner = full.shrink(rad);
+            let d = p - inner.clamp(p);
+            if d.x != 0.0 && d.y != 0.0 && d.length() > rad - g {
+                (l, r, t, b) = (d.x < 0.0, d.x > 0.0, d.y < 0.0, d.y > 0.0);
+            }
+            use egui::viewport::ResizeDirection as D;
+            match (l, r, t, b) {
+                (true, _, true, _) => Some(D::NorthWest),
+                (_, true, true, _) => Some(D::NorthEast),
+                (true, _, _, true) => Some(D::SouthWest),
+                (_, true, _, true) => Some(D::SouthEast),
+                (true, ..) => Some(D::West),
+                (_, true, ..) => Some(D::East),
+                (_, _, true, _) => Some(D::North),
+                (_, _, _, true) => Some(D::South),
+                _ => None,
+            }
+        });
+        if let Some(d) = edge {
+            use egui::viewport::ResizeDirection as D;
+            use egui::CursorIcon as C;
+            ctx.set_cursor_icon(match d {
+                D::North | D::South => C::ResizeVertical,
+                D::East | D::West => C::ResizeHorizontal,
+                D::NorthWest | D::SouthEast => C::ResizeNwSe,
+                _ => C::ResizeNeSw,
+            });
+            if ctx.input(|i| i.pointer.primary_pressed()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(d));
+            }
+        } else if resp.drag_started() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        let n = self.view.len();
+        if !std::mem::take(&mut self.mini_vol_hover) && resp.hovered() {
+            let d = ctx.input(|i| i.smooth_scroll_delta);
+            self.scroll_acc += d.y + d.x;
+            while self.scroll_acc <= -30.0 {
+                self.scroll_acc += 30.0;
+                if self.cf_target + 1 < n {
+                    self.cf_target += 1;
+                }
+            }
+            while self.scroll_acc >= 30.0 {
+                self.scroll_acc -= 30.0;
+                self.cf_target = self.cf_target.saturating_sub(1);
+            }
+        }
+        if n > 0 {
+            self.cf_target = self.cf_target.min(n - 1);
+            self.cf_pos = self.cf_target as f32;
+            self.ensure_covers();
+        }
+        let side = full.width().min(full.height());
+        let rect = Rect::from_center_size(full.center(), vec2(side, side));
+        let corner = side * 0.055;
+        match self.view.get(self.cf_target).copied() {
+            Some(ai) => {
+                let (tex, solid) = match self.tex_for(ai) {
+                    Some(t) => (t, None),
+                    None => (self.white.id(), Some(placeholder_color(&self.albums[ai].key))),
+                };
+                draw_cover(ui.painter(), tex, solid, rect.left(), rect.right(), rect.center().y, side, side, 255, false);
+            }
+            None => {
+                ui.painter().rect_filled(rect, corner, PANEL);
+                ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Vibes", FontId::proportional(16.0), DIM);
+            }
+        }
+
+        // hover overlay
+        let hovered = ctx.pointer_hover_pos().map(|p| full.contains(p)).unwrap_or(false) || ctx.dragged_id().is_some();
+        let a = ctx.animate_bool_with_time(egui::Id::new("mini_hover"), hovered, 0.16);
+        let mut act: Option<u8> = None;
+        if a == 0.0 || resp.clicked() {
+            self.mini_vol = false;
+        }
+        if a > 0.0 {
+            ui.painter().rect_filled(rect, corner, Color32::from_black_alpha((125.0 * a) as u8));
+            let (title, sub, dur) = match self.queue.get(self.qi).filter(|_| self.audio.has_track()) {
+                Some(t) => (t.title.clone(), t.artist.clone(), t.secs as f32),
+                None => match self.view.get(self.cf_target) {
+                    Some(&ai) => (self.albums[ai].name.clone(), self.albums[ai].artist.clone(), 0.0),
+                    None => (String::new(), String::new(), 0.0),
+                },
+            };
+            let playing = self.audio.has_track() && !self.audio.is_paused();
+            let c = rect.center();
+            ui.scope(|ui| {
+                ui.set_opacity(a);
+                let live = a > 0.5;
+                let btn = (side * 0.2).clamp(34.0, 48.0);
+                let big = btn * 1.25;
+                let gap = btn * 1.05 + big * 0.5;
+                let r_prev = Rect::from_center_size(c - vec2(gap, 0.0), vec2(btn, btn));
+                let r_play = Rect::from_center_size(c, vec2(big, big));
+                let r_next = Rect::from_center_size(c + vec2(gap, 0.0), vec2(btn, btn));
+                // volume + expand + close, top right
+                let bs = vec2(30.0, 26.0);
+                let inset = 8.0 + corner * 0.25; // clear of the corner's resize grip
+                let r_close = Rect::from_min_size(pos2(rect.right() - inset - bs.x, rect.top() + inset), bs);
+                let r_exp = r_close.translate(vec2(-bs.x - 6.0, 0.0));
+                let r_vol = r_exp.translate(vec2(-bs.x - 6.0, 0.0));
+                let vol_w = (side - 2.0 * inset).min(200.0);
+                let vol_bar = Rect::from_min_size(pos2(r_close.right() - vol_w, r_close.bottom() + 6.0), vec2(vol_w, 28.0));
+                // in a very small window the slider takes the place of the playback buttons
+                if !(self.mini_vol && vol_bar.bottom() > r_play.top()) {
+                    if icon_button_at(ui, r_prev, Icon::Prev, None, "m_prev").clicked() && live {
+                        act = Some(0);
+                    }
+                    let pi = if playing { Icon::Pause } else { Icon::Play };
+                    if icon_button_at(ui, r_play, pi, Some(accent()), "m_play").clicked() && live {
+                        act = Some(1);
+                    }
+                    if icon_button_at(ui, r_next, Icon::Next, None, "m_next").clicked() && live {
+                        act = Some(2);
+                    }
+                }
+                let level = self.audio.volume;
+                let vr = icon_button_at(ui, r_vol, Icon::Volume(level), self.mini_vol.then_some(accent()), "m_vol");
+                let mut over_vol = vr.hovered();
+                if vr.on_hover_text(format!("Volume {:.0}%", level * 100.0)).clicked() && live {
+                    self.mini_vol = !self.mini_vol;
+                }
+                if self.mini_vol {
+                    over_vol |= ui.rect_contains_pointer(vol_bar);
+                    ui.painter().rect_filled(vol_bar, 14.0, Color32::from_black_alpha(150));
+                    let mut child = ui.new_child(egui::UiBuilder::new().id_salt("m_volbar").max_rect(vol_bar));
+                    if let Some(v) = volume_bar(&mut child, level, vol_w).filter(|_| live) {
+                        self.user_volume(v);
+                    }
+                }
+                self.mini_vol_hover = over_vol;
+                let wheel = if over_vol && live { ctx.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
+                if wheel != 0.0 {
+                    self.user_volume((self.audio.volume + wheel / 1000.0).clamp(0.0, 1.0));
+                }
+                if icon_button_at(ui, r_exp, Icon::Expand, None, "m_exp").on_hover_text("Expand").clicked() && live {
+                    act = Some(3);
+                }
+                if icon_button_at(ui, r_close, Icon::Close, None, "m_close").on_hover_text("Close").clicked() && live {
+                    act = Some(4);
+                }
+                // title + thin seek bar along the bottom
+                let tx = rect.left() + 14.0;
+                let tw = rect.width() - 28.0;
+                let clip = Rect::from_min_size(pos2(tx, rect.bottom() - 62.0), vec2(tw, 40.0));
+                let pt = ui.painter().with_clip_rect(clip);
+                let title_w = if dur > 0.0 { tw - 92.0 } else { tw };
+                elided(ui.painter(), pos2(tx, clip.top() + 10.0), &title, 15.0, Color32::WHITE, title_w);
+                if dur > 0.0 {
+                    ui.painter().text(
+                        pos2(tx + tw, clip.top() + 4.0),
+                        Align2::RIGHT_TOP,
+                        format!("{} / {}", fmt_time(self.audio.pos()), fmt_time(dur)),
+                        FontId::proportional(13.0),
+                        Color32::from_gray(225),
+                    );
+                }
+                pt.text(pos2(tx, clip.top() + 20.0), Align2::LEFT_TOP, &sub, FontId::proportional(14.0), Color32::from_gray(200));
+                let bar = Rect::from_min_size(pos2(tx, rect.bottom() - 16.0), vec2(tw, 12.0));
+                let sresp = ui.interact(bar, ui.id().with("m_seek"), Sense::click_and_drag());
+                let frac = if dur > 0.0 { (self.audio.pos() / dur).clamp(0.0, 1.0) } else { 0.0 };
+                let shown = self.seek_drag.unwrap_or(frac);
+                let track = Rect::from_center_size(bar.center(), vec2(bar.width(), 4.0));
+                ui.painter().rect_filled(track, 2.0, Color32::from_white_alpha(60));
+                let fill = Rect::from_min_max(track.min, pos2(track.left() + track.width() * shown, track.bottom()));
+                ui.painter().rect_filled(fill, 2.0, Color32::WHITE);
+                if (sresp.dragged() || sresp.clicked()) && live {
+                    if let Some(pp) = sresp.interact_pointer_pos() {
+                        self.seek_drag = Some(((pp.x - track.left()) / track.width()).clamp(0.0, 1.0));
+                    }
+                }
+                if (sresp.drag_stopped() || sresp.clicked()) && live {
+                    if let Some(f) = self.seek_drag.take() {
+                        if dur > 0.0 {
+                            self.audio.seek(f * dur);
+                        }
+                    }
+                }
+            });
+        }
+        match act {
+            Some(0) => self.prev(),
+            Some(1) => self.toggle_pause(),
+            Some(2) => self.next(),
+            Some(3) => {
+                let v = self.cfg.last_full;
+                self.set_view(ctx, v);
+            }
+            Some(4) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            _ => {}
+        }
+        let mut menu: Option<u8> = None;
+        resp.context_menu(|ui| {
+            if ui.button("Expand window").clicked() {
+                menu = Some(3);
+                ui.close();
+            }
+            if ui.button("Close").clicked() {
+                menu = Some(4);
+                ui.close();
+            }
+        });
+        match menu {
+            Some(3) => {
+                let v = self.cfg.last_full;
+                self.set_view(ctx, v);
+            }
+            Some(4) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            _ => {}
+        }
+        if a > 0.0 && a < 1.0 {
+            ctx.request_repaint();
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_scan();
+        self.poll_covers(ctx);
+        self.poll_save();
+        if std::mem::take(&mut self.balance_wanted) {
+            self.balance_request(ctx);
+        }
+        self.balance_tick(ctx);
+        if self.scan.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(300));
+        }
+        if self.audio.has_track() {
+            if self.audio.finished() {
+                self.on_track_end();
+            }
+            if !self.audio.is_paused() {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.handle_keys(&ctx);
+        self.handle_drops(&ctx);
+
+
+        self.update_tint(&ctx);
+        self.audio.eq.set_tap(self.eq_open && self.cfg.view != 2 && !self.show_settings);
+
+        // collapsed: only the cover, no title bar
+        if self.cfg.view == 2 {
+            egui::CentralPanel::default().frame(egui::Frame::new()).show_inside(ui, |ui| {
+                self.mini_view(ui, &ctx);
+            });
+            return;
+        }
+
+        self.paint_ambient(ui, &ctx);
+
+        egui::Panel::bottom("controls")
+            .frame(glass_frame(20))
+            .show_separator_line(false)
+            .show_inside(ui, |ui| {
+                self.controls(ui, &ctx);
+            });
+
+        // the graph needs the height in a small window; the list comes back when the equaliser closes
+        let room = !self.eq_open || ui.max_rect().height() > 480.0;
+        if self.cfg.show_list && !self.show_settings && room {
+            let f = glass_frame(16).inner_margin(egui::Margin::symmetric(8, 4));
+            egui::Panel::bottom("tracks")
+                .frame(f)
+                .show_separator_line(false)
+                .resizable(true)
+                .default_size(130.0)
+                .size_range(40.0..=600.0)
+                .show_inside(ui, |ui| {
+                    self.track_list(ui, &ctx);
+                });
+        }
+
+        let central = if self.show_settings {
+            glass_frame(18)
+        } else {
+            egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 6))
+        };
+        egui::CentralPanel::default().frame(central).show_inside(ui, |ui| {
+            if self.show_settings {
+                self.settings_page(ui, &ctx);
+                return;
+            }
+            self.top_bar(ui);
+            if self.eq_open {
+                glass_frame(16)
+                    .inner_margin(egui::Margin::symmetric(8, 8))
+                    .outer_margin(egui::Margin::ZERO)
+                    .show(ui, |ui| self.eq_panel(ui, &ctx));
+                return;
+            }
+            let cap_h = 40.0;
+            let h = (ui.available_height() - cap_h).max(40.0);
+            ui.allocate_ui(vec2(ui.available_width(), h), |ui| {
+                self.coverflow(ui, &ctx);
+            });
+            self.album_caption(ui);
+        });
+
+        self.editor_window(&ctx);
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.cfg.last_album = self.current_album_key().unwrap_or_default();
+        eframe::set_value(storage, "cfg", &self.cfg);
+    }
+
+    fn clear_color(&self, _v: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+}
+
+fn main() -> eframe::Result {
+    let portable = portable_dir();
+    if portable.is_none() {
+        win::mark_running();
+    }
+    let opts = eframe::NativeOptions {
+        persistence_path: portable.map(|d| d.join("app.ron")),
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Vibes")
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default())
+            .with_transparent(true)
+            .with_inner_size([345.0, 525.0])
+            .with_min_inner_size([300.0, 280.0]),
+        persist_window: true,
+        ..Default::default()
+    };
+    eframe::run_native(&app_name(), opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
