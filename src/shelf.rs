@@ -394,7 +394,7 @@ fn flow(slots: Vec<Slot>, width: f32, item_w: f32, item_h: f32, div_w: f32, gap:
 fn stacks(groups: Vec<(String, Vec<usize>)>, width: f32, spine_w: f32, spine_h: f32, per_pile: usize, plank: f32) -> Flow {
     let pad = 22.0;
     let (col_gap, group_gap) = (8.0, 34.0);
-    let head = 34.0; // room above the piles for the letter of a pile and a pulled-out case
+    let head = 22.0; // room above the piles for a pulled-out case
     let right = width - pad;
     // first share the groups out over the shelves, left to right
     let mut rows: Vec<Vec<(f32, String, Vec<usize>)>> = vec![vec![]];
@@ -430,11 +430,30 @@ fn stacks(groups: Vec<(String, Vec<usize>)>, width: f32, spine_w: f32, spine_h: 
             }
         }
     }
+    // spread each full shelf's groups across its width, so the space left over isn't all on the right;
+    // the last shelf keeps the spacing of the one above it, so its piles line up with them
+    let rows: Vec<_> = rows.into_iter().filter(|r| !r.is_empty()).collect();
+    let n_rows = rows.len();
+    let mut spread = 0.0;
+    let rows: Vec<_> = rows
+        .into_iter()
+        .enumerate()
+        .map(|(ri, row)| {
+            let end = row.iter().map(|(x, _, a)| x + a.len().div_ceil(per_pile).max(1) as f32 * col_w - col_gap).fold(pad, f32::max);
+            let n = row.len();
+            if n > 1 {
+                let room = (right - end) / (n - 1) as f32;
+                spread = if ri + 1 < n_rows { room } else { spread.min(room) };
+            }
+            let k = if n > 1 { spread.max(0.0) } else { 0.0 };
+            row.into_iter().enumerate().map(|(i, (x, l, a))| (x + i as f32 * k, l, a)).collect::<Vec<_>>()
+        })
+        .collect();
     // then stack each shelf only as high as its tallest pile
     let mut items = vec![];
     let mut shelves = vec![];
     let mut top = 0.0;
-    for row in rows.into_iter().filter(|r| !r.is_empty()) {
+    for row in rows {
         let tallest = row.iter().map(|(_, _, a)| a.len().min(per_pile)).max().unwrap_or(1);
         let floor = top + head + tallest as f32 * spine_h;
         for (x, label, albums) in row {
@@ -455,7 +474,7 @@ fn stacks(groups: Vec<(String, Vec<usize>)>, width: f32, spine_w: f32, spine_h: 
             }
         }
         shelves.push(floor);
-        top = floor + plank + 30.0;
+        top = floor + plank + 18.0;
     }
     Flow { items, shelves, height: top + pad }
 }
@@ -792,6 +811,10 @@ impl App {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // same place as in the player: the right-most button
+                let gear = icon_button(ui, Icon::Gear, false, false).on_hover_text("Options");
+                self.gear_menu(&gear, ctx);
+                ui.add_space(4.0);
                 let n = self.cfg.playlists.get(self.cfg.playlist).map(|p| p.tracks.len()).unwrap_or(0);
                 let label = if n > 0 { format!("Setlist ({n})") } else { "Setlist".into() };
                 if glass_button(ui, &label, self.cfg.setlist_open).on_hover_text("Show / hide the setlist").clicked() {
@@ -1112,7 +1135,12 @@ impl App {
         let meta = self.lib.meta[ai];
         let ids = a.tracks.clone();
         let (name, artist) = (a.name.clone(), a.artist.clone());
-        let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("case_back", ai)).max_rect(inner));
+        // a short list sits in the middle of the insert rather than leaving its bottom empty:
+        // the block's height from the last frame says how far down to start
+        let hid = egui::Id::new(("case_back_h", ai));
+        let off = ctx.data(|d| d.get_temp::<f32>(hid)).map(|h| ((inner.height() - h) / 2.0).max(0.0)).unwrap_or(0.0);
+        let area = Rect::from_min_max(inner.min + vec2(0.0, off), inner.max);
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("case_back", ai)).max_rect(area));
         child.set_opacity(fade);
         let playing = self.audio.has_track().then(|| self.queue.get(self.qi).map(|t| t.path.clone())).flatten();
         let mut play: Option<usize> = None;
@@ -1120,7 +1148,7 @@ impl App {
         let mut add_album = false;
         let mut art = false;
         let mut close = false;
-        child.vertical(|ui| {
+        let block = child.vertical(|ui| {
             ui.label(egui::RichText::new(&name).size(22.0).strong().color(Color32::WHITE));
             let mut sub = artist.clone();
             if meta.year > 0 {
@@ -1176,6 +1204,11 @@ impl App {
                 });
             });
         });
+        let h = block.response.rect.height();
+        if (h - ctx.data(|d| d.get_temp::<f32>(hid)).unwrap_or(-1.0)).abs() > 0.5 {
+            ctx.data_mut(|d| d.insert_temp(hid, h));
+            ctx.request_repaint();
+        }
         if let Some(n) = play {
             self.play_album(ai, n);
         }

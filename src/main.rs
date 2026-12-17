@@ -1245,6 +1245,43 @@ impl App {
         }
     }
 
+    /// The gear button's menu, in the player and in the library.
+    pub(crate) fn gear_menu(&mut self, gear: &Response, ctx: &egui::Context) {
+        egui::Popup::menu(gear).show(|ui| {
+            ui.set_min_width(160.0);
+            let lib = self.cfg.view == 3;
+            // in the library: the album that is open, if any
+            let album = if lib { self.lib.open.as_ref().map(|o| o.ai) } else { self.view.get(self.cf_target).copied() };
+            if album.is_some() && ui.button("Tags & artwork...").clicked() {
+                if let Some(ai) = album {
+                    self.open_editor(ctx, ai, None, true);
+                }
+                ui.close();
+            }
+            if ui.button("Equalizer...").clicked() {
+                if lib {
+                    let v = self.cfg.last_full;
+                    self.set_view(ctx, v);
+                }
+                self.eq_open = true;
+                ui.close();
+            }
+            let mut bal = self.cfg.balance;
+            if ui.checkbox(&mut bal, "Balance output").on_hover_text(BALANCE_TIP).changed() {
+                self.set_balance(bal, ctx);
+            }
+            if ui.checkbox(&mut self.cfg.on_top, "Keep on top").changed() {
+                let lvl = if self.cfg.on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(lvl));
+            }
+            ui.separator();
+            if ui.button("Options...").clicked() {
+                self.show_settings = true;
+                ui.close();
+            }
+        });
+    }
+
     fn top_bar(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
@@ -1268,32 +1305,7 @@ impl App {
             // right-aligned group: gear is always the right-most button
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let gear = icon_button(ui, Icon::Gear, false, false);
-                egui::Popup::menu(&gear).show(|ui| {
-                    ui.set_min_width(160.0);
-                    if ui.button("Tags & artwork...").clicked() {
-                        if let Some(&ai) = self.view.get(self.cf_target) {
-                            self.open_editor(&ctx, ai, None, true);
-                        }
-                        ui.close();
-                    }
-                    if ui.button("Equalizer...").clicked() {
-                        self.eq_open = true;
-                        ui.close();
-                    }
-                    let mut bal = self.cfg.balance;
-                    if ui.checkbox(&mut bal, "Balance output").on_hover_text(BALANCE_TIP).changed() {
-                        self.set_balance(bal, &ctx);
-                    }
-                    if ui.checkbox(&mut self.cfg.on_top, "Keep on top").changed() {
-                        let lvl = if self.cfg.on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
-                        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(lvl));
-                    }
-                    ui.separator();
-                    if ui.button("Options...").clicked() {
-                        self.show_settings = true;
-                        ui.close();
-                    }
-                });
+                self.gear_menu(&gear, &ctx);
                 if icon_button(ui, Icon::Collapse, false, false).on_hover_text("Collapse to mini player").clicked() {
                     self.set_view(&ctx, 2);
                 }
@@ -1624,15 +1636,19 @@ impl App {
     fn settings_page(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         const TABS: [&str; 5] = ["Folders", "Playback", "Window", "Data", "About"];
         let mut changed = false;
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(TABS[self.settings_tab]).size(18.0).strong());
+        // a fixed-height row, so the title and the close button share a centre line
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(TABS[self.settings_tab]).size(18.0).strong().color(Color32::WHITE));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if icon_button(ui, Icon::Close, false, false).on_hover_text("Close (Esc)").clicked() {
                     self.show_settings = false;
                 }
             });
         });
+        ui.add_space(4.0);
         ui.separator();
+        ui.add_space(4.0);
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(84.0);
@@ -1660,19 +1676,27 @@ impl App {
                 }
             });
             ui.separator();
-            ui.vertical(|ui| match self.settings_tab {
+            ui.add_space(6.0);
+            // a short window scrolls the page rather than cutting it off
+            egui::ScrollArea::vertical().id_salt("options").auto_shrink([false, false]).show(ui, |ui| ui.vertical(|ui| match self.settings_tab {
                 0 => {
+                    section(ui, "Music folders");
                     let mut remove = None;
                     for (i, f) in self.cfg.folders.iter_mut().enumerate() {
-                        ui.horizontal(|ui| {
+                        row(ui, |ui| {
                             if ui.checkbox(&mut f.enabled, "").changed() {
                                 changed = true;
                             }
+                            // the path takes the room the button leaves, starting next to the box
+                            let w = (ui.available_width() - 90.0).max(40.0);
+                            ui.allocate_ui_with_layout(vec2(w, 28.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.add(egui::Label::new(egui::RichText::new(short_path(&f.path)).color(Color32::from_gray(215))).truncate())
+                                    .on_hover_text(f.path.to_string_lossy());
+                            });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("Remove").clicked() {
+                                if glass_button(ui, "Remove", false).clicked() {
                                     remove = Some(i);
                                 }
-                                ui.add(egui::Label::new(f.path.to_string_lossy()).truncate());
                             });
                         });
                     }
@@ -1683,9 +1707,9 @@ impl App {
                     if self.cfg.folders.is_empty() {
                         ui.label(egui::RichText::new("No folders yet.").color(DIM));
                     }
-                    ui.separator();
+                    ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("Add folder...").clicked() {
+                        if glass_button(ui, "Add folder...", false).clicked() {
                             if let Some(p) = rfd::FileDialog::new().set_title("Add a music folder").pick_folder() {
                                 if !self.cfg.folders.iter().any(|f| f.path == p) {
                                     self.cfg.folders.push(Source { path: p, enabled: true });
@@ -1693,14 +1717,15 @@ impl App {
                                 }
                             }
                         }
-                        if ui.button("Rescan").clicked() {
+                        if glass_button(ui, "Rescan", false).clicked() {
                             changed = true;
                         }
                         let demo_on = Self::demo_dir().is_some_and(|d| self.cfg.folders.iter().any(|f| f.path == d && f.enabled));
-                        if !demo_on && ui.add_enabled(self.demo.is_none(), egui::Button::new("Load demo library")).on_hover_text("24 made-up albums with short tunes, for trying things out").clicked() {
+                        if !demo_on && self.demo.is_none() && glass_button(ui, "Load demo library", false).on_hover_text("24 made-up albums with short tunes, for trying things out").clicked() {
                             self.start_demo(ctx);
                         }
                     });
+                    ui.add_space(4.0);
                     if let Some(d) = &self.demo {
                         ui.label(format!("Making demo albums... {} / {}", d.progress.load(Ordering::Relaxed), demo::total_files()));
                     }
@@ -1714,23 +1739,27 @@ impl App {
                     }
                 }
                 1 => {
-                    ui.label("When an album ends");
+                    section(ui, "When an album ends");
                     ui.radio_value(&mut self.cfg.repeat, 0, "Stop");
                     ui.radio_value(&mut self.cfg.repeat, 1, "Repeat the album / queue");
                     ui.radio_value(&mut self.cfg.repeat, 2, "Repeat the song");
-                    ui.add_space(8.0);
-                    ui.label("Volume");
+                    ui.add_space(14.0);
+                    section(ui, "Volume");
+                    let mut v = self.audio.volume;
+                    ui.spacing_mut().slider_width = (ui.available_width() - 70.0).clamp(80.0, 260.0);
+                    let sl = egui::Slider::new(&mut v, 0.0..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)).custom_parser(|t| t.trim_end_matches('%').trim().parse::<f64>().ok().map(|v| v / 100.0));
+                    if ui.add(sl).changed() {
+                        self.user_volume(v);
+                    }
+                    ui.add_space(6.0);
                     let mut bal = self.cfg.balance;
                     if ui.checkbox(&mut bal, "Balance output").changed() {
                         self.set_balance(bal, ctx);
                     }
-                    ui.label(egui::RichText::new(BALANCE_TIP).small().color(DIM));
-                    let mut v = self.audio.volume;
-                    if ui.add(egui::Slider::new(&mut v, 0.0..=1.0)).changed() {
-                        self.user_volume(v);
-                    }
+                    ui.label(egui::RichText::new(BALANCE_TIP).size(12.5).color(DIM));
                 }
                 2 => {
+                    section(ui, "Window");
                     if ui.checkbox(&mut self.cfg.on_top, "Keep window on top").changed() {
                         let lvl = if self.cfg.on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
                         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(lvl));
@@ -1742,12 +1771,26 @@ impl App {
                 }
                 3 => self.backup_page(ui),
                 _ => {
-                    ui.label(egui::RichText::new("Vibes").strong());
-                    ui.label(egui::RichText::new("A tiny music player.").color(DIM));
-                    ui.add_space(6.0);
-                    ui.label(egui::RichText::new("Space  play / pause\nLeft / Right  browse albums\nEnter  play album\nUp / Down  volume").color(DIM));
+                    ui.label(egui::RichText::new("Vibes").size(16.0).strong().color(Color32::WHITE));
+                    ui.label(egui::RichText::new(format!("Version {}  ·  a tiny music player", env!("CARGO_PKG_VERSION"))).color(DIM));
+                    ui.add_space(14.0);
+                    section(ui, "Keyboard");
+                    egui::Grid::new("keys").num_columns(2).spacing(vec2(16.0, 6.0)).show(ui, |ui| {
+                        for (k, what) in [
+                            ("Space", "Play / pause"),
+                            ("Left / Right", "Browse albums"),
+                            ("Enter", "Play the album"),
+                            ("Up / Down", "Volume"),
+                            ("L", "Library and setlists"),
+                            ("Esc", "Close a panel"),
+                        ] {
+                            ui.label(egui::RichText::new(k).color(Color32::from_gray(225)));
+                            ui.label(egui::RichText::new(what).color(DIM));
+                            ui.end_row();
+                        }
+                    });
                 }
-            });
+            }));
         });
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.show_settings = false;
@@ -2079,6 +2122,30 @@ fn dominant_color(img: &egui::ColorImage) -> Color32 {
         h.v *= 0.94;
     }
     h.into()
+}
+
+/// A path with the home folder written as ~, so the part that tells folders apart fits.
+fn short_path(p: &std::path::Path) -> String {
+    let full = p.to_string_lossy().to_string();
+    match std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from) {
+        Some(h) if !h.as_os_str().is_empty() => match p.strip_prefix(&h) {
+            Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
+            Ok(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.to_string_lossy()),
+            Err(_) => full,
+        },
+        _ => full,
+    }
+}
+
+/// A row of fixed height whose items share a centre line (a plain row lines up with its first item's top).
+fn row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), add).inner
+}
+
+/// A heading inside the options page.
+fn section(ui: &mut Ui, text: &str) {
+    ui.label(egui::RichText::new(text).size(13.0).strong().color(Color32::from_gray(170)));
+    ui.add_space(2.0);
 }
 
 fn glass_button(ui: &mut Ui, text: &str, active: bool) -> Response {
@@ -2668,6 +2735,14 @@ impl App {
             if std::env::var("VIBES_TRAY").is_ok() {
                 self.cfg.tray = true;
             }
+            // VIBES_SETTINGS=tab number opens the options there; VIBES_EQ=1 the equaliser
+            if let Some(t) = std::env::var("VIBES_SETTINGS").ok().and_then(|s| s.parse().ok()) {
+                self.show_settings = true;
+                self.settings_tab = t;
+            }
+            if std::env::var("VIBES_EQ").is_ok() {
+                self.eq_open = true;
+            }
             if std::env::var("VIBES_LIB_DESC").is_ok() {
                 self.cfg.lib_desc = true;
             }
@@ -2808,7 +2883,22 @@ impl eframe::App for App {
         if self.cfg.view == 3 {
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 6)))
-                .show_inside(ui, |ui| self.library_view(ui, &ctx));
+                .show_inside(ui, |ui| {
+                    if !self.show_settings {
+                        self.library_view(ui, &ctx);
+                        return;
+                    }
+                    // options: a column as wide as a comfortable page, in the middle of the wide window
+                    let full = ui.max_rect();
+                    let w = full.width().min(640.0);
+                    let r = Rect::from_min_size(pos2(full.center().x - w / 2.0, full.top()), vec2(w, full.height()));
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
+                        glass_frame(18).show(ui, |ui| {
+                            ui.set_min_size(ui.available_size());
+                            self.settings_page(ui, &ctx);
+                        });
+                    });
+                });
             self.editor_window(&ctx);
             self.dev_hooks(&ctx);
             return;

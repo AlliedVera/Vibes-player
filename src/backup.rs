@@ -423,19 +423,18 @@ impl App {
             self.backup.song_bytes = Some(self.tracks.iter().map(|t| t.size).sum());
         }
         if let Some(d) = data_dir() {
-            ui.label("Settings, setlists and case art are kept together in one folder.");
-            ui.horizontal(|ui| {
-                ui.add(egui::Label::new(egui::RichText::new(d.to_string_lossy()).small().color(DIM)).truncate());
-            });
+            section(ui, "Where it's kept");
             let pics = art_dir().and_then(|d| std::fs::read_dir(d).ok()).map(|r| r.count()).unwrap_or(0);
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(format!("{pics} case pictures")).color(DIM));
-                if ui.small_button(if cfg!(target_os = "macos") { "Show in Finder" } else { "Open folder" }).clicked() {
+            let art = if pics == 1 { "1 case picture".to_string() } else { format!("{pics} case pictures") };
+            ui.label(egui::RichText::new(format!("Settings, setlists and {art} are kept together in one folder:")).color(DIM));
+            ui.add(egui::Label::new(egui::RichText::new(short_path(&d)).size(12.5).color(Color32::from_gray(200))).truncate()).on_hover_text(d.to_string_lossy());
+            row(ui, |ui| {
+                if glass_button(ui, if cfg!(target_os = "macos") { "Show in Finder" } else { "Open folder" }, false).clicked() {
                     open_in_files(&d);
                 }
             });
         }
-        ui.separator();
+        ui.add_space(14.0);
 
         if let Some(job) = &self.backup.job {
             let n = job.progress.load(Ordering::Relaxed);
@@ -446,7 +445,7 @@ impl App {
 
         if let Some(p) = &mut self.backup.pending {
             let m = &p.manifest;
-            ui.label(egui::RichText::new("Import").strong());
+            section(ui, "Import");
             ui.label(egui::RichText::new(p.file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()).color(DIM));
             let mut what = format!("Settings and {} case pictures", p.art);
             if m.songs > 0 {
@@ -459,7 +458,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.add(egui::Label::new(egui::RichText::new(p.dest.to_string_lossy()).color(accent_bright())).truncate());
                 });
-                if ui.button("Choose folder...").clicked() {
+                if glass_button(ui, "Choose folder...", false).clicked() {
                     if let Some(d) = rfd::FileDialog::new().set_title("Where should the songs go?").pick_folder() {
                         p.dest = d;
                     }
@@ -472,7 +471,7 @@ impl App {
             let mut cancel = false;
             ui.horizontal(|ui| {
                 go = glass_button(ui, "Import", true).clicked();
-                cancel = ui.button("Cancel").clicked();
+                cancel = glass_button(ui, "Cancel", false).clicked();
             });
             if go {
                 self.start_import();
@@ -483,18 +482,19 @@ impl App {
             return;
         }
 
-        ui.label(egui::RichText::new("Export").strong());
+        section(ui, "Export");
         ui.radio_value(&mut self.backup.with_songs, false, "Settings and case art");
         let all = format!("Everything, with the songs ({})", human(self.backup.song_bytes.unwrap_or(0)));
         ui.radio_value(&mut self.backup.with_songs, true, all);
+        ui.add_space(4.0);
         if glass_button(ui, "Export...", false).clicked() {
             let name = if self.backup.with_songs { "Vibes backup with songs.zip" } else { "Vibes backup.zip" };
             if let Some(f) = rfd::FileDialog::new().set_title("Save the backup").set_file_name(name).add_filter("Zip", &["zip"]).save_file() {
                 self.start_export(f);
             }
         }
-        ui.add_space(8.0);
-        ui.label(egui::RichText::new("Import").strong());
+        ui.add_space(14.0);
+        section(ui, "Import");
         if glass_button(ui, "Import...", false).on_hover_text("Asks where to put the songs before anything is changed").clicked() {
             self.pick_import();
         }
