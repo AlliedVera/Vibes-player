@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod case_art;
 mod demo;
 mod eq;
 mod eq_ui;
@@ -92,6 +93,8 @@ struct Config {
     setlist_open: bool,
     playlists: Vec<shelf::Playlist>,
     playlist: usize,
+    /// album key -> which case pictures are saved (case_art::ART_*)
+    case_art: HashMap<String, u8>,
     eq2_default: eq::Curve,
     eq2_tracks: HashMap<String, eq::Curve>, // key = file path
     eq2_albums: HashMap<String, eq::Curve>, // key = album_key
@@ -114,7 +117,7 @@ impl Default for Config {
                 folders.push(Source { path: m, enabled: true });
             }
         }
-        Self { folders, volume: 0.8, on_top: false, show_list: true, repeat: 0, last_album: String::new(), view: 0, last_full: 0, normal_size: [345.0, 525.0], mini_size: [250.0, 250.0], balance: false, balance_target: None, eq_on: true, lib_mode: 0, lib_sort: 0, lib_desc: false, lib_size: [1180.0, 780.0], setlist_open: false, playlists: vec![], playlist: 0, eq_default: [0.0; 12], eq_tracks: HashMap::new(), eq_albums: HashMap::new(), eq2_default: eq::Curve::default(), eq2_tracks: HashMap::new(), eq2_albums: HashMap::new() }
+        Self { folders, volume: 0.8, on_top: false, show_list: true, repeat: 0, last_album: String::new(), view: 0, last_full: 0, normal_size: [345.0, 525.0], mini_size: [250.0, 250.0], balance: false, balance_target: None, eq_on: true, lib_mode: 0, lib_sort: 0, lib_desc: false, lib_size: [1180.0, 780.0], setlist_open: false, playlists: vec![], playlist: 0, case_art: HashMap::new(), eq_default: [0.0; 12], eq_tracks: HashMap::new(), eq_albums: HashMap::new(), eq2_default: eq::Curve::default(), eq2_tracks: HashMap::new(), eq2_albums: HashMap::new() }
     }
 }
 
@@ -393,6 +396,8 @@ fn setup_style(ctx: &egui::Context) {
     }
     v.selection.bg_fill = ACCENT.linear_multiply(0.55);
     v.hyperlink_color = ACCENT;
+    // always dark: otherwise a computer in light mode gets egui's light windows and menus
+    ctx.set_theme(egui::Theme::Dark);
     ctx.set_visuals(v);
     ctx.global_style_mut(|s| {
         use egui::{FontFamily::Proportional, TextStyle::*};
@@ -1613,6 +1618,9 @@ impl App {
                 continue;
             }
             let Ok(bytes) = std::fs::read(&p) else { continue };
+            if self.art_editor_takes_drop(ctx, &bytes) {
+                continue;
+            }
             if self.editor.is_none() {
                 // dropping an image on the main window = set art for the selected album
                 if let Some(&ai) = self.view.get(self.cf_target) {
@@ -2377,6 +2385,11 @@ impl App {
             }
             if let Some(m) = std::env::var("VIBES_LIB_MODE").ok().and_then(|s| s.parse().ok()) {
                 self.cfg.lib_mode = m;
+            }
+            // VIBES_ART_SRC=picture opens the case artwork editor on the first album with it;
+            // VIBES_ART_SAVE=1 also saves all three parts with the starting selection
+            if let Ok(src) = std::env::var("VIBES_ART_SRC") {
+                self.lib_dev_art(ctx, &src, std::env::var("VIBES_ART_SAVE").is_ok());
             }
             if std::env::var("VIBES_SETLIST").is_ok() {
                 // open the setlist, and give an empty one a few songs to look at

@@ -3,15 +3,18 @@
 //! Albums and songs can be dragged onto the setlist panel on the right.
 
 use super::*;
+use crate::case_art::{ART_BACK, ART_FRONT, ART_SPINE};
 use std::collections::HashSet;
-use std::f32::consts::{FRAC_PI_2, PI};
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use std::path::Path;
 
 pub const MODES: [&str; 3] = ["Shelf", "Spines", "Carousel"];
 pub const SORTS: [&str; 4] = ["Artist", "Album", "Year", "Recently added"];
 
-/// Jewel case width : height.
-const CASE_ASPECT: f32 = 1.08;
+/// Jewel case width : height (142 x 125 mm).
+const CASE_ASPECT: f32 = 142.0 / 125.0;
+/// Thickness, as a share of the width (10.4 mm).
+const DEPTH: f32 = 10.4 / 142.0;
 /// Seconds for the case to come forward and turn over.
 const FLIP_SECS: f32 = 0.7;
 const SETLIST_W: f32 = 300.0;
@@ -65,77 +68,160 @@ pub struct Lib {
     car_target: f32,
     car_acc: f32,
     renaming: Option<String>,
+    /// album (and its rect) a carousel right-click was on
+    menu_ai: Option<(usize, Rect)>,
+    /// loaded case pictures, by album key and part
+    pub art_tex: HashMap<(String, u8), TextureHandle>,
+    pub art_editor: Option<crate::case_art::ArtEditor>,
+}
+
+/// What the right-click menu on a case asked for.
+#[derive(Clone, Copy)]
+pub enum MenuAct {
+    Open,
+    Play,
+    AddToSetlist,
+    Art,
+}
+
+fn album_menu(ui: &mut Ui) -> Option<MenuAct> {
+    let mut act = None;
+    ui.set_min_width(170.0);
+    for (label, a) in [("Open case", MenuAct::Open), ("Play album", MenuAct::Play), ("Add to setlist", MenuAct::AddToSetlist)] {
+        if ui.button(label).clicked() {
+            act = Some(a);
+            ui.close();
+        }
+    }
+    ui.separator();
+    if ui.button("Case artwork...").on_hover_text("Front, spine and back pictures, cut from any image").clicked() {
+        act = Some(MenuAct::Art);
+        ui.close();
+    }
+    act
 }
 
 // ------------------------------------------------------------------ geometry
 
-/// A case seen straight on or turned about its vertical axis: both side edges stay vertical,
-/// the nearer one a little taller. `u` runs across the case, `v` down it.
-#[derive(Clone, Copy)]
-struct Quad {
-    xl: f32,
-    xr: f32,
-    cy: f32,
-    hl: f32,
-    hr: f32,
+/// Which side of the jewel case.
+#[derive(Clone, Copy, PartialEq)]
+enum Face {
+    Front,
+    Back,
+    /// the hinge side, where the spine of the insert shows through
+    Spine,
+    /// the opening side, opposite the hinge
+    Edge,
+    Top,
 }
 
-impl Quad {
-    fn flat(r: Rect) -> Self {
-        Quad { xl: r.left(), xr: r.right(), cy: r.center().y, hl: r.height(), hr: r.height() }
+/// A jewel case as a real box: 142 x 125 x 10.4 mm, turned about its vertical axis and drawn in
+/// perspective. Faces that point away are not drawn, so turning it shows its thickness.
+#[derive(Clone, Copy)]
+struct CaseBox {
+    c: Pos2,
+    w: f32,
+    h: f32,
+    d: f32,
+    /// turn: 0 shows the front, PI the back, PI/2 the spine
+    phi: f32,
+    /// how far we look down on it (0 = straight on)
+    tilt: f32,
+    focal: f32,
+}
+
+impl CaseBox {
+    /// A case whose front, seen straight on, fills a rect of height `h` centred on `c`.
+    fn new(c: Pos2, h: f32, phi: f32) -> Self {
+        let w = h * CASE_ASPECT;
+        CaseBox { c, w, h, d: w * DEPTH, phi, tilt: 0.0, focal: h * 4.5 }
     }
-    /// `phi` = 0 shows the front, PI the back.
-    fn turned(c: Pos2, w: f32, h: f32, phi: f32) -> Self {
-        let we = w * phi.cos();
-        let k = 0.1 * phi.sin();
-        Quad { xl: c.x - we / 2.0, xr: c.x + we / 2.0, cy: c.y, hl: h * (1.0 + k), hr: h * (1.0 - k) }
+    fn tilted(mut self, tilt: f32) -> Self {
+        self.tilt = tilt;
+        self
     }
-    /// The same quad seen from behind: its own left is on the viewer's right.
-    fn mirrored(self) -> Self {
-        Quad { xl: self.xr, xr: self.xl, hl: self.hr, hr: self.hl, ..self }
+    /// Point on a face: `u` across it and `v` down it, as seen when that face is turned to us.
+    fn local(&self, face: Face, u: f32, v: f32) -> [f32; 3] {
+        let (hw, hh, hd) = (self.w / 2.0, self.h / 2.0, self.d / 2.0);
+        let y = -hh + v * self.h;
+        match face {
+            Face::Front => [-hw + u * self.w, y, -hd],
+            Face::Back => [hw - u * self.w, y, hd],
+            Face::Spine => [-hw, y, hd - u * self.d],
+            Face::Edge => [hw, y, -hd + u * self.d],
+            Face::Top => [-hw + u * self.w, -hh, hd - v * self.d],
+        }
     }
-    fn pt(&self, u: f32, v: f32) -> Pos2 {
-        let x = self.xl + (self.xr - self.xl) * u;
-        let h = self.hl + (self.hr - self.hl) * u;
-        pos2(x, self.cy + (v - 0.5) * h)
+    fn project(&self, [x, y, z]: [f32; 3]) -> Pos2 {
+        let (s, c) = self.phi.sin_cos();
+        let xr = x * c - z * s;
+        let zr = z * c + x * s;
+        let k = self.focal / (self.focal + zr);
+        pos2(self.c.x + xr * k, self.c.y + (y - zr * self.tilt) * k)
     }
-    fn poly(&self, p: &egui::Painter, uv: &[(f32, f32)], fill: Color32, stroke: Stroke) {
-        let mut pts: Vec<Pos2> = uv.iter().map(|&(u, v)| self.pt(u, v)).collect();
-        // keep a clockwise winding so anti-aliasing feathers outwards when the quad is mirrored
-        let area: f32 = (0..pts.len()).map(|i| {
-            let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
-            a.x * b.y - b.x * a.y
-        }).sum();
-        if area < 0.0 {
+    fn pt(&self, face: Face, u: f32, v: f32) -> Pos2 {
+        self.project(self.local(face, u, v))
+    }
+    fn corners(&self, face: Face) -> [Pos2; 4] {
+        [self.pt(face, 0.0, 0.0), self.pt(face, 1.0, 0.0), self.pt(face, 1.0, 1.0), self.pt(face, 0.0, 1.0)]
+    }
+    /// Faces are wound clockwise on screen when they look at us.
+    fn visible(&self, face: Face) -> bool {
+        area(&self.corners(face)) > 0.5
+    }
+    /// Width on screen of a face, measured across its middle.
+    fn face_width(&self, face: Face) -> f32 {
+        (self.pt(face, 1.0, 0.5) - self.pt(face, 0.0, 0.5)).length()
+    }
+    fn bounds(&self) -> Rect {
+        let mut r = Rect::NOTHING;
+        for f in [Face::Front, Face::Back] {
+            for p in self.corners(f) {
+                r.extend_with(p);
+            }
+        }
+        r
+    }
+    fn poly(&self, p: &egui::Painter, face: Face, uv: &[(f32, f32)], fill: Color32) {
+        let mut pts: Vec<Pos2> = uv.iter().map(|&(u, v)| self.pt(face, u, v)).collect();
+        if area(&pts) < 0.0 {
             pts.reverse();
         }
-        p.add(Shape::convex_polygon(pts, fill, stroke));
+        p.add(Shape::convex_polygon(pts, fill, Stroke::NONE));
     }
-    fn fill(&self, p: &egui::Painter, u0: f32, u1: f32, v0: f32, v1: f32, col: Color32) {
-        self.poly(p, &[(u0, v0), (u1, v0), (u1, v1), (u0, v1)], col, Stroke::NONE);
+    fn fill(&self, p: &egui::Painter, face: Face, u0: f32, u1: f32, v0: f32, v1: f32, col: Color32) {
+        self.poly(p, face, &[(u0, v0), (u1, v0), (u1, v1), (u0, v1)], col);
     }
-    fn image(&self, p: &egui::Painter, tex: TextureId, u0: f32, u1: f32, v0: f32, v1: f32, col: Color32) {
-        const N: usize = 8;
+    /// A picture on part of a face, cut into strips so perspective stays close to right.
+    fn image(&self, p: &egui::Painter, face: Face, tex: TextureId, (u0, u1, v0, v1): (f32, f32, f32, f32), col: Color32) {
+        const N: usize = 10;
         let mut mesh = egui::Mesh::with_texture(tex);
         for k in 0..=N {
             let t = k as f32 / N as f32;
             let u = u0 + (u1 - u0) * t;
             let i = mesh.vertices.len() as u32;
-            mesh.vertices.push(egui::epaint::Vertex { pos: self.pt(u, v0), uv: pos2(t, 0.0), color: col });
-            mesh.vertices.push(egui::epaint::Vertex { pos: self.pt(u, v1), uv: pos2(t, 1.0), color: col });
+            mesh.vertices.push(egui::epaint::Vertex { pos: self.pt(face, u, v0), uv: pos2(t, 0.0), color: col });
+            mesh.vertices.push(egui::epaint::Vertex { pos: self.pt(face, u, v1), uv: pos2(t, 1.0), color: col });
             if k > 0 {
                 mesh.indices.extend_from_slice(&[i - 2, i - 1, i, i - 1, i + 1, i]);
             }
         }
         p.add(Shape::mesh(mesh));
     }
-    fn outline(&self, p: &egui::Painter, stroke: Stroke) {
-        let pts = vec![self.pt(0.0, 0.0), self.pt(1.0, 0.0), self.pt(1.0, 1.0), self.pt(0.0, 1.0)];
-        p.add(Shape::closed_line(pts, stroke));
+    fn outline(&self, p: &egui::Painter, face: Face, stroke: Stroke) {
+        p.add(Shape::closed_line(self.corners(face).to_vec(), stroke));
     }
-    fn width(&self) -> f32 {
-        (self.xr - self.xl).abs()
-    }
+}
+
+/// Signed area, positive when clockwise on screen.
+fn area(pts: &[Pos2]) -> f32 {
+    (0..pts.len())
+        .map(|i| {
+            let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+            a.x * b.y - b.x * a.y
+        })
+        .sum::<f32>()
+        / 2.0
 }
 
 fn shade_col(c: Color32, k: f32) -> Color32 {
@@ -152,40 +238,91 @@ fn ease(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Where the cover sits inside the case, in case coordinates.
-const COVER_U: (f32, f32) = (0.105, 0.975);
-const COVER_V: (f32, f32) = (0.035, 0.965);
+/// Where the printed parts sit on each face (u0, u1, v0, v1), from real jewel case sizes:
+/// a 120 mm booklet behind the front, a 138 x 118 mm tray card behind the back, and the card's
+/// 6.5 mm folded ends showing through the hinge side.
+const FRONT_ART: (f32, f32, f32, f32) = (0.127, 0.972, 0.02, 0.98);
+const BACK_ART: (f32, f32, f32, f32) = (0.014, 0.986, 0.028, 0.972);
+const SPINE_ART: (f32, f32, f32, f32) = (0.19, 0.81, 0.028, 0.972);
 
-/// Front of a jewel case: dark hinge on the left, the cover behind clear plastic.
-fn paint_front(p: &egui::Painter, q: &Quad, tex: TextureId, solid: Option<Color32>, light: f32) {
-    q.fill(p, 0.0, 1.0, 0.0, 1.0, shade_col(Color32::from_rgb(26, 27, 31), light));
-    q.fill(p, 0.0, 0.08, 0.0, 1.0, shade_col(Color32::from_rgb(12, 12, 14), light));
-    let col = match solid {
-        Some(c) => shade_col(c, light),
-        None => Color32::from_gray((255.0 * light).min(255.0) as u8),
-    };
-    q.image(p, tex, COVER_U.0, COVER_U.1, COVER_V.0, COVER_V.1, col);
-    if q.width() > 30.0 {
-        for u in [0.022, 0.042, 0.062] {
-            let s = Stroke::new(1.0, Color32::from_white_alpha((22.0 * light) as u8));
-            p.line_segment([q.pt(u, 0.04), q.pt(u, 0.96)], s);
-        }
-    }
-    // the plastic: a soft diagonal sheen and a bright edge
-    q.poly(p, &[(0.1, 0.0), (0.56, 0.0), (0.32, 1.0), (0.1, 1.0)], Color32::from_white_alpha((13.0 * light) as u8), Stroke::NONE);
-    p.line_segment([q.pt(0.09, 0.0), q.pt(0.09, 1.0)], Stroke::new(1.0, Color32::from_white_alpha(30)));
-    q.outline(p, Stroke::new(1.0, Color32::from_white_alpha((70.0 * light) as u8)));
+/// What a case looks like: its pictures and colours.
+struct Look {
+    cover: TextureId,
+    /// colour for a cover that has no picture
+    solid: Option<Color32>,
+    front: Option<TextureId>,
+    spine: Option<TextureId>,
+    back: Option<TextureId>,
+    tint: Color32,
+    label: String,
 }
 
-/// Back of the case: the printed insert, with its two folded spine strips.
-fn paint_back(p: &egui::Painter, q: &Quad, paper: Color32, light: f32) {
-    q.fill(p, 0.0, 1.0, 0.0, 1.0, shade_col(Color32::from_rgb(26, 27, 31), light));
-    q.fill(p, 0.025, 0.975, 0.03, 0.97, shade_col(paper, light));
-    let spine = shade_col(paper, light * 0.72);
-    q.fill(p, 0.025, 0.07, 0.03, 0.97, spine);
-    q.fill(p, 0.93, 0.975, 0.03, 0.97, spine);
-    q.poly(p, &[(0.3, 0.0), (0.7, 0.0), (0.5, 1.0), (0.2, 1.0)], Color32::from_white_alpha((9.0 * light) as u8), Stroke::NONE);
-    q.outline(p, Stroke::new(1.0, Color32::from_white_alpha((70.0 * light) as u8)));
+const PLASTIC: Color32 = Color32::from_rgb(26, 27, 31);
+
+fn paint_case(p: &egui::Painter, b: &CaseBox, k: &Look, light: f32) {
+    let plastic = shade_col(PLASTIC, light);
+    let gray = Color32::from_gray((255.0 * light).min(255.0) as u8);
+    let edge = Stroke::new(1.0, Color32::from_white_alpha((60.0 * light) as u8));
+    for face in [Face::Top, Face::Spine, Face::Edge, Face::Back, Face::Front] {
+        if !b.visible(face) {
+            continue;
+        }
+        match face {
+            Face::Front => {
+                b.fill(p, face, 0.0, 1.0, 0.0, 1.0, plastic);
+                b.fill(p, face, 0.0, 0.105, 0.0, 1.0, shade_col(Color32::from_rgb(12, 12, 14), light));
+                match k.front {
+                    Some(t) => b.image(p, face, t, FRONT_ART, gray),
+                    None => {
+                        let col = k.solid.map(|c| shade_col(c, light)).unwrap_or(gray);
+                        b.image(p, face, k.cover, FRONT_ART, col);
+                    }
+                }
+                if b.face_width(face) > 30.0 {
+                    for u in [0.025, 0.05, 0.075] {
+                        p.line_segment([b.pt(face, u, 0.04), b.pt(face, u, 0.96)], Stroke::new(1.0, Color32::from_white_alpha((22.0 * light) as u8)));
+                    }
+                }
+                b.poly(p, face, &[(0.11, 0.0), (0.56, 0.0), (0.32, 1.0), (0.11, 1.0)], Color32::from_white_alpha((13.0 * light) as u8));
+                p.line_segment([b.pt(face, 0.11, 0.0), b.pt(face, 0.11, 1.0)], Stroke::new(1.0, Color32::from_white_alpha(30)));
+                b.outline(p, face, edge);
+            }
+            Face::Back => {
+                b.fill(p, face, 0.0, 1.0, 0.0, 1.0, plastic);
+                match k.back {
+                    Some(t) => b.image(p, face, t, BACK_ART, gray),
+                    None => b.fill(p, face, BACK_ART.0, BACK_ART.1, BACK_ART.2, BACK_ART.3, shade_col(paper_for(k.tint), light)),
+                }
+                b.poly(p, face, &[(0.3, 0.0), (0.7, 0.0), (0.5, 1.0), (0.2, 1.0)], Color32::from_white_alpha((9.0 * light) as u8));
+                b.outline(p, face, edge);
+            }
+            Face::Spine => {
+                b.fill(p, face, 0.0, 1.0, 0.0, 1.0, shade_col(Color32::from_rgb(16, 16, 19), light));
+                match k.spine {
+                    Some(t) => b.image(p, face, t, SPINE_ART, gray),
+                    None => {
+                        b.fill(p, face, SPINE_ART.0, SPINE_ART.1, SPINE_ART.2, SPINE_ART.3, shade_col(k.tint, light * 0.9));
+                        let w = b.face_width(face);
+                        if w >= 9.0 {
+                            let len = (b.pt(face, 0.5, 0.95) - b.pt(face, 0.5, 0.05)).length();
+                            spine_text(p, b.pt(face, 0.5, 0.5), &k.label, (w * 0.62).min(12.0), shade_col(text_on(k.tint), light), len);
+                        }
+                    }
+                }
+                b.outline(p, face, edge);
+            }
+            Face::Edge => {
+                b.fill(p, face, 0.0, 1.0, 0.0, 1.0, shade_col(Color32::from_rgb(20, 21, 25), light));
+                // the seam between lid and tray
+                p.line_segment([b.pt(face, 0.35, 0.01), b.pt(face, 0.35, 0.99)], Stroke::new(1.0, Color32::from_white_alpha((40.0 * light) as u8)));
+                b.outline(p, face, edge);
+            }
+            Face::Top => {
+                b.fill(p, face, 0.0, 1.0, 0.0, 1.0, shade_col(Color32::from_rgb(48, 49, 55), light));
+                b.outline(p, face, edge);
+            }
+        }
+    }
 }
 
 fn drop_shadow(p: &egui::Painter, r: Rect, strength: f32) {
@@ -306,6 +443,10 @@ fn paint_divider(p: &egui::Painter, r: Rect, label: &str, col: Color32) {
 // ------------------------------------------------------------------ app side
 
 impl App {
+    pub(super) fn lib_prepare_pub(&mut self) {
+        self.lib_prepare();
+    }
+
     fn lib_prepare(&mut self) {
         let want = (self.cfg.lib_sort, self.cfg.lib_desc);
         if self.lib.dirty || self.lib.meta.len() != self.albums.len() {
@@ -407,6 +548,34 @@ impl App {
         }
     }
 
+    fn look(&mut self, ctx: &egui::Context, ai: usize) -> Look {
+        let (cover, solid) = self.cover_of(ai);
+        let a = &self.albums[ai];
+        let label = format!("{}  ·  {}", a.artist, a.name);
+        Look {
+            cover,
+            solid,
+            front: self.case_art(ctx, ai, ART_FRONT),
+            spine: self.case_art(ctx, ai, ART_SPINE),
+            back: self.case_art(ctx, ai, ART_BACK),
+            tint: self.album_tint(ai),
+            label,
+        }
+    }
+
+    fn album_menu_act(&mut self, ctx: &egui::Context, ai: usize, act: MenuAct, r: Rect, phi: f32) {
+        match act {
+            MenuAct::Open => self.open_case(ai, r, phi),
+            MenuAct::Play => self.play_album(ai, 0),
+            MenuAct::AddToSetlist => {
+                let paths = self.album_paths(ai);
+                self.setlist_insert(paths, None);
+                self.cfg.setlist_open = true;
+            }
+            MenuAct::Art => self.open_art_editor(ctx, ai),
+        }
+    }
+
     fn open_case(&mut self, ai: usize, from: Rect, phi0: f32) {
         if self.lib.open.is_none() {
             self.lib.open = Some(Open { ai, from, phi0, t: 0.0, closing: false });
@@ -492,6 +661,8 @@ impl App {
         self.open_case_overlay(ui, ctx, content);
         self.drag_ghost(ctx, if sw > 1.0 { Some(panel) } else { None });
 
+        self.art_editor_window(ctx);
+
         // keep at most a few hundred covers decoded
         if self.covers.len() > 260 {
             let keep = std::mem::take(&mut self.lib.visible);
@@ -574,7 +745,8 @@ impl App {
             _ => None,
         };
 
-        let mut clicked: Option<(usize, Rect)> = None;
+        let mut clicked: Option<(usize, Rect, f32)> = None;
+        let mut menu: Option<(usize, MenuAct, Rect)> = None;
         let mut drag_start: Option<usize> = None;
         let scroll = egui::ScrollArea::vertical()
             .id_salt(if spines { "spines" } else { "shelf" })
@@ -615,6 +787,7 @@ impl App {
                             ui.interact(r, id, Sense::hover())
                         };
                         let away = Some(ai) == open_ai || Some(ai) == dragging_album;
+                        let look = self.look(ctx, ai);
                         let hov = resp.hovered() && interactive && self.lib.drag.is_none();
                         let lift = ctx.animate_bool_with_time(id, hov, 0.12);
                         self.lib.slots.insert(ai, r);
@@ -622,26 +795,33 @@ impl App {
                             // the gap where the case was taken from
                             p.rect_stroke(r.shrink(2.0), 3.0, Stroke::new(1.0, Color32::from_white_alpha(25)), egui::StrokeKind::Inside);
                         } else if spines {
-                            self.paint_spine(&p, r.translate(vec2(0.0, -16.0 * lift)), ai, lift);
+                            self.paint_spine(&p, r.translate(vec2(0.0, -16.0 * lift)), ai, &look, lift);
                             if hov {
                                 hovered_label = Some((ai, r));
                             }
                         } else {
                             let rr = r.translate(vec2(0.0, -7.0 * lift));
                             drop_shadow(&p, rr, 0.6 + 0.5 * lift);
-                            let (tex, solid) = self.cover_of(ai);
-                            paint_front(&p, &Quad::flat(rr), tex, solid, 0.92 + 0.08 * lift);
+                            // seen from the middle of the room: cases off to the side show a little of their side
+                            let phi = ((rr.center().x - area.center().x) / (area.width() * 0.5)).clamp(-1.0, 1.0) * 0.3;
+                            paint_case(&p, &CaseBox::new(rr.center(), rr.height(), phi), &look, 0.92 + 0.08 * lift);
                             // label strip on the shelf edge
                             let lab = Rect::from_min_max(pos2(r.left(), r.bottom() + 5.0), pos2(r.right(), r.bottom() + 5.0 + plank - 2.0));
                             let a = &self.albums[ai];
                             elided(&p, pos2(lab.left() + 2.0, lab.center().y), &a.name, 11.0, Color32::from_rgb(236, 220, 196), lab.width() - 4.0);
                         }
                         if resp.clicked() {
-                            clicked = Some((ai, r));
+                            let phi = if spines { FRAC_PI_2 } else { ((r.center().x - area.center().x) / (area.width() * 0.5)).clamp(-1.0, 1.0) * 0.3 };
+                            clicked = Some((ai, r, phi));
                         }
                         if resp.drag_started() {
                             drag_start = Some(ai);
                         }
+                        resp.context_menu(|ui| {
+                            if let Some(a) = album_menu(ui) {
+                                menu = Some((ai, a, r));
+                            }
+                        });
                         if hov && !spines {
                             let a = &self.albums[ai];
                             let year = self.lib.meta[ai].year;
@@ -659,8 +839,8 @@ impl App {
                 let pr = pr.translate(vec2(0.0, (area.top() + 8.0 - pr.top()).max(0.0)));
                 let top = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("spine_peek")));
                 drop_shadow(&top, pr, 1.0);
-                let (tex, solid) = self.cover_of(ai);
-                paint_front(&top, &Quad::flat(pr), tex, solid, 1.0);
+                let look = self.look(ctx, ai);
+                paint_case(&top, &CaseBox::new(pr.center(), pr.height(), 0.0), &look, 1.0);
                 let a = &self.albums[ai];
                 let cap = Rect::from_min_size(pos2(pr.left(), pr.bottom() + 4.0), vec2(pr.width().max(160.0), 36.0));
                 top.rect_filled(cap, 6.0, Color32::from_black_alpha(190));
@@ -669,8 +849,11 @@ impl App {
             }
         });
 
-        if let Some((ai, r)) = clicked {
-            self.open_case(ai, r, if spines { -FRAC_PI_2 } else { 0.0 });
+        if let Some((ai, r, phi)) = clicked {
+            self.open_case(ai, r, phi);
+        }
+        if let Some((ai, act, r)) = menu {
+            self.album_menu_act(ctx, ai, act, r, if spines { FRAC_PI_2 } else { 0.0 });
         }
         if let Some(ai) = drag_start {
             self.lib.drag = Some(Drag::Album(ai));
@@ -678,21 +861,25 @@ impl App {
         }
     }
 
-    fn paint_spine(&self, p: &egui::Painter, r: Rect, ai: usize, lift: f32) {
-        let tint = self.album_tint(ai);
+    fn paint_spine(&self, p: &egui::Painter, r: Rect, ai: usize, look: &Look, lift: f32) {
         p.rect_filled(r.translate(vec2(2.0, 2.0)), 2.0, Color32::from_black_alpha(80));
         p.rect_filled(r, 2.0, Color32::from_rgb(18, 18, 21));
         let band = r.shrink2(vec2(2.0, 3.0));
-        p.rect_filled(band, 1.5, shade_col(tint, 0.85 + 0.15 * lift));
+        let light = 0.85 + 0.15 * lift;
+        if let Some(t) = look.spine {
+            let g = Color32::from_gray((255.0 * light) as u8);
+            p.image(t, band, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), g);
+        } else {
+            p.rect_filled(band, 1.5, shade_col(look.tint, light));
+            let fg = text_on(look.tint);
+            spine_text(p, pos2(band.center().x, band.top() + band.height() * 0.42), &look.label, 11.5, fg, band.height() * 0.78);
+            let year = self.lib.meta[ai].year;
+            if year > 0 {
+                p.text(pos2(band.center().x, band.bottom() - 8.0), Align2::CENTER_CENTER, format!("{:02}", year % 100), FontId::proportional(9.5), fg.gamma_multiply(0.8));
+            }
+        }
         // highlight down the rounded hinge
         p.line_segment([pos2(band.left() + 1.5, band.top()), pos2(band.left() + 1.5, band.bottom())], Stroke::new(1.0, Color32::from_white_alpha(60)));
-        let a = &self.albums[ai];
-        let fg = text_on(tint);
-        spine_text(p, pos2(band.center().x, band.top() + band.height() * 0.42), &format!("{}  ·  {}", a.artist, a.name), 11.5, fg, band.height() * 0.78);
-        let year = self.lib.meta[ai].year;
-        if year > 0 {
-            p.text(pos2(band.center().x, band.bottom() - 8.0), Align2::CENTER_CENTER, format!("{:02}", year % 100), FontId::proportional(9.5), fg.gamma_multiply(0.8));
-        }
     }
 
     fn empty_library(&mut self, ui: &mut Ui, area: Rect) {
@@ -818,23 +1005,20 @@ impl App {
             }
             let scale = 0.62 + 0.38 * (z + 1.0) / 2.0;
             let h = case_h * scale;
-            let w = h * CASE_ASPECT;
             let cx = c.x + r_x * th.sin();
             let cy = base_y - h * 0.5 + r_y * z - 4.0;
             let light = 0.45 + 0.55 * ((z + 1.0) / 2.0).powf(1.3);
             if Some(ai) == open_ai {
                 continue;
             }
-            let q = Quad::turned(pos2(cx, cy), w, h, th);
-            let rect = Rect::from_center_size(pos2(cx, cy), vec2(q.width().max(4.0), h));
+            let b = CaseBox::new(pos2(cx, cy), h, th).tilted(0.2);
+            let rect = b.bounds();
+            // a little shadow on the turntable
+            p.rect_filled(Rect::from_center_size(pos2(cx, cy + h * 0.5 + 2.0), vec2(rect.width(), 5.0)), 3.0, Color32::from_black_alpha((60.0 * z.max(0.2)) as u8));
+            let look = self.look(ctx, ai);
+            paint_case(&p, &b, &look, light);
             if z > 0.0 {
-                let (tex, solid) = self.cover_of(ai);
-                // a little shadow on the turntable
-                p.rect_filled(Rect::from_center_size(pos2(cx, cy + h * 0.5 + 2.0), vec2(q.width(), 5.0)), 3.0, Color32::from_black_alpha((60.0 * z) as u8));
-                paint_front(&p, &q, tex, solid, light);
                 hits.push((ai, rect, d));
-            } else {
-                paint_back(&p, &q.mirrored(), paper_for(self.album_tint(ai)), light * 0.8);
             }
             if d.abs() < 0.5 {
                 self.lib.slots.insert(ai, rect);
@@ -864,10 +1048,21 @@ impl App {
         if resp.clicked() {
             if let Some((ai, r, d)) = hit {
                 if d.abs() < 0.5 {
-                    self.open_case(ai, r, 0.0);
+                    self.open_case(ai, r, d * step);
                 } else {
                     self.lib.car_target = (self.lib.car_pos + d).round();
                 }
+            }
+        }
+        // right-click: the menu belongs to the case under the pointer
+        if resp.secondary_clicked() {
+            self.lib.menu_ai = hit.map(|h| (h.0, h.1));
+        }
+        if let Some((ai, r)) = self.lib.menu_ai {
+            let mut act = None;
+            resp.context_menu(|ui| act = album_menu(ui));
+            if let Some(a) = act {
+                self.album_menu_act(ctx, ai, a, r, 0.0);
             }
         }
         // dragging vertically pulls a case off the rack, towards the setlist
@@ -909,10 +1104,11 @@ impl App {
         let to = Rect::from_center_size(area.center(), vec2(h * CASE_ASPECT, h));
         let mv = ease(t / 0.65);
         let flip = ease((t - 0.25) / 0.75);
-        // a spine-out case starts as tall as the spine, a facing case as its own rect
-        let from_case = if phi0 != 0.0 { Rect::from_center_size(from.center(), vec2(from.height() * CASE_ASPECT, from.height())) } else { from };
+        // the case is as tall as the slot it came from; a spine-out one turns through its front
+        let from_case = Rect::from_center_size(from.center(), vec2(from.height() * CASE_ASPECT, from.height()));
         let r = lerp_rect(from_case, to, mv);
-        let phi = phi0 + (PI - phi0) * flip;
+        let target = if phi0 > FRAC_PI_4 { -PI } else { PI };
+        let phi = phi0 + (target - phi0) * flip;
 
         let p = ui.painter().with_clip_rect(area);
         p.rect_filled(area, 14.0, Color32::from_black_alpha((170.0 * ease(t)) as u8));
@@ -924,14 +1120,14 @@ impl App {
         }
 
         drop_shadow(&p, r, ease(t) * 1.4);
-        let q = Quad::turned(r.center(), r.width(), r.height(), phi);
-        let tint = self.album_tint(ai);
-        let paper = paper_for(tint);
-        if phi.cos() >= 0.0 {
-            let (tex, solid) = self.cover_of(ai);
-            paint_front(&p, &q, tex, solid, 1.0);
-        } else {
-            paint_back(&p, &q.mirrored(), paper, 1.0);
+        let look = self.look(ctx, ai);
+        paint_case(&p, &CaseBox::new(r.center(), r.height(), phi), &look, 1.0);
+        // right-click on the case
+        let case_resp = ui.interact(r, ui.id().with("open_case"), Sense::click());
+        let mut act = None;
+        case_resp.context_menu(|ui| act = album_menu(ui));
+        if let Some(a) = act {
+            self.album_menu_act(ctx, ai, a, r, 0.0);
         }
         if t >= 0.92 && !closing || (closing && t > 0.85) {
             let fade = ((t - 0.85) / 0.15).clamp(0.0, 1.0);
@@ -941,17 +1137,14 @@ impl App {
 
     /// The printed back of the case: song list, spines and buttons.
     fn case_back_contents(&mut self, ui: &mut Ui, ctx: &egui::Context, r: Rect, ai: usize, fade: f32) {
-        let q = Quad::flat(r);
-        let insert = Rect::from_min_max(q.pt(0.025, 0.03), q.pt(0.975, 0.97));
-        let left_sp = Rect::from_min_max(q.pt(0.025, 0.03), q.pt(0.07, 0.97));
-        let right_sp = Rect::from_min_max(q.pt(0.93, 0.03), q.pt(0.975, 0.97));
-        let inner = Rect::from_min_max(pos2(left_sp.right() + 14.0, insert.top() + 14.0), pos2(right_sp.left() - 14.0, insert.bottom() - 12.0));
+        let b = CaseBox::new(r.center(), r.height(), PI);
+        let insert = Rect::from_two_pos(b.pt(Face::Back, BACK_ART.0, BACK_ART.2), b.pt(Face::Back, BACK_ART.1, BACK_ART.3));
+        let inner = insert.shrink2(vec2(30.0, 18.0));
+        // printed artwork on the back: a dark panel keeps the song list readable over it
+        if self.has_art(ai, ART_BACK) {
+            ui.painter().rect_filled(inner.expand(10.0), 12.0, Color32::from_black_alpha((165.0 * fade) as u8));
+        }
         let a = &self.albums[ai];
-        let fg = Color32::from_gray(235).gamma_multiply(fade);
-        let p = ui.painter().clone();
-        let spine_label = format!("{}  ·  {}", a.artist.to_uppercase(), a.name);
-        spine_text(&p, left_sp.center(), &spine_label, 11.0, fg.gamma_multiply(0.8), left_sp.height() - 20.0);
-        spine_text(&p, right_sp.center(), &spine_label, 11.0, fg.gamma_multiply(0.8), right_sp.height() - 20.0);
 
         let meta = self.lib.meta[ai];
         let ids = a.tracks.clone();
@@ -962,6 +1155,7 @@ impl App {
         let mut play: Option<usize> = None;
         let mut drag: Option<usize> = None;
         let mut add_album = false;
+        let mut art = false;
         let mut close = false;
         child.vertical(|ui| {
             ui.label(egui::RichText::new(&name).size(22.0).strong().color(Color32::WHITE));
@@ -1009,6 +1203,9 @@ impl App {
                 if glass_button(ui, "Add to setlist", false).clicked() {
                     add_album = true;
                 }
+                if glass_button(ui, "Case art...", false).on_hover_text("Front, spine and back pictures for this case").clicked() {
+                    art = true;
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if glass_button(ui, "Close", false).on_hover_text("Esc").clicked() {
                         close = true;
@@ -1022,6 +1219,9 @@ impl App {
         if let Some(ti) = drag {
             self.lib.drag = Some(Drag::Track(ti));
             self.cfg.setlist_open = true;
+        }
+        if art {
+            self.open_art_editor(ctx, ai);
         }
         if add_album {
             let paths = self.album_paths(ai);
@@ -1314,8 +1514,8 @@ impl App {
                 let h = if over { 64.0 } else { 96.0 };
                 let r = Rect::from_center_size(pp + vec2(h * 0.25, h * 0.2), vec2(h * CASE_ASPECT, h));
                 drop_shadow(&p, r, 1.2);
-                let (tex, solid) = self.cover_of(ai);
-                paint_front(&p, &Quad::turned(r.center(), r.width(), r.height(), -0.25), tex, solid, 1.0);
+                let look = self.look(ctx, ai);
+                paint_case(&p, &CaseBox::new(r.center(), r.height(), -0.35), &look, 1.0);
                 let n = self.albums[ai].tracks.len();
                 let badge = Rect::from_center_size(r.right_top() + vec2(-4.0, 4.0), vec2(30.0, 20.0));
                 p.rect_filled(badge, 10.0, accent());
