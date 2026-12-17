@@ -315,6 +315,22 @@ enum Cover {
 
 // ------------------------------------------------------------------ app
 
+/// The small player that opens from the menu bar or tray icon.
+#[derive(Default)]
+struct Popup {
+    /// top-left corner on screen, in points; None while closed
+    at: Option<Pos2>,
+    focused: bool,
+    closed_at: f64,
+    seek: Option<f32>,
+    /// the playing album's key and cover
+    cover: Option<(String, Option<TextureHandle>)>,
+    /// album whose cover was asked for on the small player's behalf
+    asked: String,
+}
+
+const POP_SIZE: egui::Vec2 = egui::Vec2::new(380.0, 132.0);
+
 struct DemoJob {
     rx: Receiver<Result<PathBuf, String>>,
     progress: Arc<AtomicUsize>,
@@ -376,6 +392,7 @@ struct App {
     show_settings: bool,
     backup: backup::Backup,
     tray: Option<tray::Tray>,
+    pop: Popup,
     settings_tab: usize,
     editor: Option<Editor>,
     status: String,
@@ -498,6 +515,7 @@ impl App {
             show_settings: false,
             backup: backup::Backup::default(),
             tray: None,
+            pop: Popup::default(),
             settings_tab: 0,
             editor: None,
             status: String::new(),
@@ -696,7 +714,7 @@ impl App {
             }
             let paths = self.albums[ai].tracks.iter().take(3).map(|&t| self.tracks[t].path.clone()).collect();
             self.covers.insert(key.clone(), Cover::Pending);
-            let _ = self.cover_tx.send(CoverRequest { album: ai, key, paths });
+            let _ = self.cover_tx.send(CoverRequest { album: ai, key, paths, always: false });
         }
         // evict far-away textures
         if self.covers.len() > 40 {
@@ -857,7 +875,10 @@ impl App {
         } else if !self.cfg.tray && self.tray.is_some() {
             self.tray = None;
         }
-        let Some(t) = &mut self.tray else { return };
+        let Some(t) = &mut self.tray else {
+            self.pop.at = None;
+            return;
+        };
         let song = match self.queue.get(self.qi) {
             Some(tr) if self.audio.has_track() => {
                 if tr.artist.is_empty() { tr.title.clone() } else { format!("{}  –  {}", tr.title, tr.artist) }
@@ -865,7 +886,9 @@ impl App {
             _ => String::new(),
         };
         t.update(&song, self.audio.has_track() && !self.audio.is_paused());
-        for c in t.commands() {
+        let cmds = t.commands();
+        self.track_pop_cover();
+        for c in cmds {
             use egui::ViewportCommand as V;
             match c {
                 tray::Cmd::Show => {
@@ -877,8 +900,185 @@ impl App {
                 tray::Cmd::Next => self.next(),
                 tray::Cmd::Prev => self.prev(),
                 tray::Cmd::Quit => ctx.send_viewport_cmd(V::Close),
+                tray::Cmd::Popup(r) => self.toggle_popup(ctx, r),
             }
         }
+    }
+
+    /// Opens the small player under the menu bar icon (or above the tray icon), or closes it.
+    fn toggle_popup(&mut self, ctx: &egui::Context, r: [f64; 4]) {
+        let now = ctx.input(|i| i.time);
+        // the click that took focus away already closed it
+        if self.pop.at.is_some() || now - self.pop.closed_at < 0.35 {
+            self.pop.at = None;
+            return;
+        }
+        let ppp = ctx.input(|i| i.viewport().native_pixels_per_point).unwrap_or(1.0).max(0.5);
+        let [x, y, w, h] = r.map(|v| v as f32 / ppp);
+        let screen = ctx.input(|i| i.viewport().monitor_size).unwrap_or(vec2(1440.0, 900.0));
+        let mut px = (x + w / 2.0 - POP_SIZE.x / 2.0).max(8.0);
+        if x < screen.x {
+            px = px.min((screen.x - POP_SIZE.x - 8.0).max(8.0));
+        }
+        // the menu bar is at the top, the taskbar usually at the bottom
+        let py = if y > screen.y / 2.0 { y - POP_SIZE.y - 10.0 } else { y + h + 6.0 };
+        self.pop.at = Some(pos2(px, py));
+        self.pop.focused = false;
+    }
+
+    /// Keeps a cover of the playing album for the small player, whatever the main window shows.
+    fn track_pop_cover(&mut self) {
+        let Some(key) = self.queue.get(self.qi).filter(|_| self.audio.has_track()).map(album_key) else { return };
+        if self.pop.cover.as_ref().is_some_and(|c| c.0 == key) {
+            return;
+        }
+        match self.covers.get(&key) {
+            Some(Cover::Tex(h)) => self.pop.cover = Some((key, Some(h.clone()))),
+            // "missing" can also mean skipped because the main window was elsewhere: ask once ourselves
+            Some(Cover::Missing) if self.pop.asked == key => self.pop.cover = Some((key, None)),
+            Some(Cover::Pending) => {}
+            _ => {
+                self.pop.asked = key.clone();
+                if let Some(ai) = self.albums.iter().position(|a| a.key == key) {
+                    let paths = self.albums[ai].tracks.iter().take(3).map(|&t| self.tracks[t].path.clone()).collect();
+                    self.covers.insert(key.clone(), Cover::Pending);
+                    let _ = self.cover_tx.send(CoverRequest { album: ai, key, paths, always: true });
+                }
+            }
+        }
+    }
+
+    fn tray_popup(&mut self, ctx: &egui::Context) {
+        let Some(at) = self.pop.at else { return };
+        let builder = egui::ViewportBuilder::default()
+            .with_title("Vibes")
+            .with_position(at)
+            .with_inner_size(POP_SIZE)
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_transparent(true)
+            .with_window_level(egui::WindowLevel::AlwaysOnTop)
+            .with_taskbar(false);
+        let mut close = false;
+        ctx.show_viewport_immediate(popup_id(), builder, |ui, _| {
+            let full = ui.ctx().content_rect();
+            close = self.popup_ui(ui, full);
+        });
+        if close {
+            self.pop.at = None;
+            self.pop.closed_at = ctx.input(|i| i.time);
+        }
+    }
+
+    /// Cover, song, seek bar and buttons. Returns true when it should close.
+    fn popup_ui(&mut self, ui: &mut Ui, full: Rect) -> bool {
+        let ctx = ui.ctx().clone();
+        let (focused, asked, esc) = ctx.input(|i| (i.viewport().focused, i.viewport().close_requested(), i.key_pressed(Key::Escape)));
+        let mut close = asked || esc;
+        match focused {
+            Some(true) => self.pop.focused = true,
+            // clicked somewhere else
+            Some(false) if self.pop.focused => close = true,
+            _ => {}
+        }
+        let p = ui.painter().clone();
+        p.rect_filled(full, 14.0, PANEL);
+        p.rect_stroke(full, 14.0, Stroke::new(1.0, Color32::from_white_alpha(EDGE)), egui::StrokeKind::Inside);
+
+        let pad = 14.0;
+        let side = full.height() - 2.0 * pad;
+        let cover = Rect::from_min_size(full.min + vec2(pad, pad), vec2(side, side));
+        let cur = self.queue.get(self.qi).cloned().filter(|_| self.audio.has_track());
+        let key = cur.as_ref().map(album_key);
+        match self.pop.cover.as_ref().filter(|c| Some(&c.0) == key.as_ref()).and_then(|c| c.1.as_ref()) {
+            Some(tex) => {
+                egui::Image::new((tex.id(), cover.size())).corner_radius(8.0).paint_at(ui, cover);
+            }
+            None => {
+                p.rect_filled(cover, 8.0, Color32::from_gray(34));
+                p.circle_stroke(cover.center(), side * 0.32, Stroke::new(2.0, Color32::from_gray(70)));
+                p.circle_filled(cover.center(), side * 0.07, Color32::from_gray(70));
+            }
+        }
+        let cr = ui.interact(cover, egui::Id::new("pop_cover"), Sense::click()).on_hover_text("Open Vibes");
+        if cr.hovered() {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let mut show = cr.clicked();
+
+        let x0 = cover.right() + 14.0;
+        let x1 = full.right() - pad;
+        let tw = x1 - x0;
+        let (title, artist, album, dur) = match &cur {
+            Some(t) => (t.title.clone(), t.artist.clone(), t.album.clone(), t.secs as f32),
+            None => ("Nothing playing".to_string(), String::new(), String::new(), 0.0),
+        };
+        let top = full.top() + pad;
+        // room on the right of the title for the "open the window" button
+        let open = Rect::from_min_size(pos2(x1 - 30.0, top - 2.0), vec2(30.0, 26.0));
+        elided(&p, pos2(x0, top + 9.0), &title, 15.0, Color32::from_gray(245), open.left() - x0 - 6.0);
+        elided(&p, pos2(x0, top + 29.0), &artist, 13.0, DIM, open.left() - x0 - 6.0);
+        if !album.is_empty() && album != title {
+            elided(&p, pos2(x0, top + 46.0), &album, 12.0, Color32::from_gray(110), tw);
+        }
+        if icon_button_at(ui, open, Icon::Expand, None, "pop_open").on_hover_text("Open Vibes").clicked() {
+            show = true;
+        }
+
+        // seek bar
+        let pos = self.audio.pos();
+        let frac = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) } else { 0.0 };
+        let bar = Rect::from_min_size(pos2(x0, top + 58.0), vec2(tw, 14.0));
+        let resp = ui.interact(bar, egui::Id::new("pop_seek"), Sense::click_and_drag());
+        let shown = self.pop.seek.unwrap_or(frac);
+        let track = Rect::from_center_size(bar.center(), vec2(bar.width(), 4.0));
+        p.rect_filled(track, 2.0, Color32::from_gray(50));
+        let fill = Rect::from_min_max(track.min, pos2(track.left() + track.width() * shown, track.bottom()));
+        p.rect_filled(fill, 2.0, accent_bright());
+        if resp.hovered() || resp.dragged() {
+            p.circle_filled(pos2(fill.right(), bar.center().y), 5.0, Color32::WHITE);
+        }
+        if let Some(pp) = resp.interact_pointer_pos().filter(|_| resp.dragged() || resp.clicked()) {
+            self.pop.seek = Some(((pp.x - track.left()) / track.width()).clamp(0.0, 1.0));
+        }
+        if resp.drag_stopped() || resp.clicked() {
+            if let Some(f) = self.pop.seek.take().filter(|_| dur > 0.0) {
+                self.audio.seek(f * dur);
+            }
+        }
+
+        // buttons, with the time on the right
+        let (small, big) = (icon_size(Icon::Next, false), icon_size(Icon::Play, true));
+        let cy = full.bottom() - pad - big.y / 2.0;
+        let r_prev = Rect::from_center_size(pos2(x0 + small.x / 2.0 - 4.0, cy), small);
+        let r_play = Rect::from_center_size(pos2(r_prev.right() + 5.0 + big.x / 2.0, cy), big);
+        let r_next = Rect::from_center_size(pos2(r_play.right() + 5.0 + small.x / 2.0, cy), small);
+        if icon_button_at(ui, r_prev, Icon::Prev, None, "pop_prev").clicked() {
+            self.prev();
+        }
+        let playing = self.audio.has_track() && !self.audio.is_paused();
+        if icon_button_at(ui, r_play, if playing { Icon::Pause } else { Icon::Play }, Some(accent()), "pop_play").clicked() {
+            self.toggle_pause();
+        }
+        if icon_button_at(ui, r_next, Icon::Next, None, "pop_next").clicked() {
+            self.next();
+        }
+        if dur > 0.0 {
+            let shown_pos = self.pop.seek.map(|f| f * dur).unwrap_or(pos);
+            p.text(pos2(x1, cy), Align2::RIGHT_CENTER, format!("{} / {}", fmt_time(shown_pos), fmt_time(dur)), FontId::proportional(12.0), DIM);
+        }
+
+        if show {
+            let root = egui::ViewportId::ROOT;
+            ctx.send_viewport_cmd_to(root, egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd_to(root, egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd_to(root, egui::ViewportCommand::Focus);
+            close = true;
+        }
+        if playing {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+        close
     }
 
     fn toggle_pause(&mut self) {
@@ -1943,6 +2143,10 @@ fn icon_size(icon: Icon, big: bool) -> egui::Vec2 {
     }
 }
 
+fn popup_id() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("vibes-tray-popup")
+}
+
 fn icon_button(ui: &mut Ui, icon: Icon, big: bool, active: bool) -> Response {
     let (rect, resp) = ui.allocate_exact_size(icon_size(icon, big), Sense::click());
     paint_icon_button(ui.painter(), rect, &resp, icon, active.then_some(accent()));
@@ -2488,8 +2692,23 @@ impl App {
                 }
             }
         }
+        let pop_shot = std::env::var("VIBES_TRAY_POP").is_ok();
+        if pop_shot && self.tray.is_some() && self.pop.at.is_none() && self.pop.closed_at == 0.0 && !self.albums.is_empty() {
+            if !self.audio.has_track() {
+                self.play_album(0, 0);
+                self.audio.set_volume(0.0);
+            }
+            self.pop.at = Some(pos2(300.0, 40.0));
+        }
         let Ok(path) = std::env::var("VIBES_SHOT") else { return };
         let now = ctx.input(|i| i.time);
+        if pop_shot && self.pop.at.is_some() {
+            // a separate window can't be photographed: draw a copy of the small player in the main one
+            let full = Rect::from_min_size(pos2(10.0, 40.0), POP_SIZE);
+            egui::Area::new(egui::Id::new("dev_pop")).fixed_pos(full.min).order(egui::Order::Foreground).show(ctx, |ui| {
+                self.popup_ui(ui, full);
+            });
+        }
         let delay: f64 = std::env::var("VIBES_SHOT_DELAY").ok().and_then(|s| s.parse().ok()).unwrap_or(4.0);
         // VIBES_SHOT_OPEN = seconds before the picture to open the first album
         let lead: Option<f64> = std::env::var("VIBES_SHOT_OPEN").ok().and_then(|s| s.parse().ok());
@@ -2501,18 +2720,19 @@ impl App {
             }
         }
         let asked = ctx.data(|d| d.get_temp::<bool>(egui::Id::new("dev_shot")).unwrap_or(false));
-        if now > delay && !asked {
+        if now > delay && !asked && (!pop_shot || self.pop.at.is_some()) {
             ctx.data_mut(|d| d.insert_temp(egui::Id::new("dev_shot"), true));
             let ctx2 = ctx.clone();
-            ctx.request_screenshot(move |img| {
+            let shot = move |img: Arc<egui::ColorImage>| {
                 let [w, h] = img.size();
                 let bytes: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
                 if let Some(buf) = image::RgbaImage::from_raw(w as u32, h as u32, bytes) {
                     let _ = buf.save(&path);
                 }
-                ctx2.send_viewport_cmd(egui::ViewportCommand::Close);
+                ctx2.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
                 ctx2.request_repaint();
-            });
+            };
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(shot)));
         }
         ctx.request_repaint_after(Duration::from_millis(100));
     }
@@ -2545,6 +2765,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.tray_popup(&ctx);
         self.handle_keys(&ctx);
         self.handle_drops(&ctx);
 

@@ -607,7 +607,7 @@ impl App {
         }
         let paths = self.albums[ai].tracks.iter().take(3).map(|&t| self.tracks[t].path.clone()).collect();
         self.covers.insert(key.clone(), Cover::Pending);
-        let _ = self.cover_tx.send(CoverRequest { album: ai, key, paths });
+        let _ = self.cover_tx.send(CoverRequest { album: ai, key, paths, always: false });
     }
 
     fn album_tint(&self, ai: usize) -> Color32 {

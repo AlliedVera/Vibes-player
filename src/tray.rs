@@ -1,5 +1,5 @@
 //! An icon in the macOS menu bar (next to VPN and Dropbox) or the Windows notification area,
-//! with play controls and the song that is playing.
+//! A left click opens a small player (cover and controls, drawn by the app), a right click a menu.
 
 #[cfg(any(target_os = "macos", windows))]
 mod imp {
@@ -15,6 +15,8 @@ mod imp {
         Next,
         Prev,
         Quit,
+        /// Left click: open or close the small player. The icon's place on screen in physical pixels: x, y, w, h.
+        Popup([f64; 4]),
     }
 
     pub struct Tray {
@@ -78,8 +80,7 @@ mod imp {
             let builder = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip("Vibes").with_icon(icon());
             #[cfg(target_os = "macos")]
             let builder = builder.with_icon_as_template(true);
-            // Windows: a left click brings the window back, the right click opens the menu
-            #[cfg(windows)]
+            // a left click opens the small player, the right click the menu
             let builder = builder.with_menu_on_left_click(false);
             let icon = builder.build().map_err(|e| e.to_string())?;
 
@@ -95,10 +96,9 @@ mod imp {
             })));
             let c3 = ctx.clone();
             TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
-                if let TrayIconEvent::Click { button: tray_icon::MouseButton::Left, button_state: tray_icon::MouseButtonState::Up, .. } = ev {
-                    if cfg!(windows) {
-                        let _ = tx.send(Cmd::Show);
-                    }
+                if let TrayIconEvent::Click { button: tray_icon::MouseButton::Left, button_state: tray_icon::MouseButtonState::Up, rect, .. } = ev {
+                    let r = [rect.position.x, rect.position.y, rect.size.width as f64, rect.size.height as f64];
+                    let _ = tx.send(Cmd::Popup(r));
                     c3.request_repaint();
                 }
             }));
@@ -113,7 +113,9 @@ mod imp {
         /// Keeps the menu's song line and Play/Pause up to date.
         pub fn update(&mut self, song: &str, playing: bool) {
             if self.shown.0 != song {
-                self.now.set_text(if song.is_empty() { "Nothing playing" } else { song });
+                // a menu is as wide as its longest line: keep the song short
+                let short = if song.chars().count() > 46 { format!("{}…", song.chars().take(45).collect::<String>().trim_end()) } else { song.to_string() };
+                self.now.set_text(if song.is_empty() { "Nothing playing" } else { &short });
                 let tip = if song.is_empty() { "Vibes".to_string() } else { format!("Vibes: {song}") };
                 let _ = self.icon.set_tooltip(Some(tip));
                 self.shown.0 = song.to_string();
@@ -144,6 +146,7 @@ mod imp {
         Next,
         Prev,
         Quit,
+        Popup([f64; 4]),
     }
 
     pub struct Tray;

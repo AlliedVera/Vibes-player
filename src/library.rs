@@ -293,6 +293,8 @@ pub struct CoverRequest  {
     pub album: usize,
     pub key: String,
     pub paths: Vec<PathBuf>,
+    /// load it even when the main window is showing albums far away (the playing album)
+    pub always: bool,
 }
 
 pub struct CoverReply {
@@ -312,7 +314,7 @@ pub fn spawn_cover_worker(
         .spawn(move || {
             while let Ok(req) = req_rx.recv() {
                 let c = center.load(Ordering::Relaxed);
-                if c != usize::MAX && req.album.abs_diff(c) > 12 {
+                if !req.always && c != usize::MAX && req.album.abs_diff(c) > 12 {
                     // user scrolled away; tell UI so it can re-request later
                     let _ = rep_tx.send(CoverReply { key: req.key, image: None });
                     ctx.request_repaint();
