@@ -5,7 +5,7 @@
 <h1 align="center">Vibes</h1>
 
 <p align="center">
-  A small, light music player for Windows, made to sit in a little window on your second monitor.
+  A small, light music player for Windows and macOS, made to sit in a little window on your second monitor.
 </p>
 
 <p align="center">
@@ -22,6 +22,8 @@ Vibes plays the music files you already have. There is no account and no streami
 ## Features
 
 - **Coverflow**: flick through your albums by cover, or switch to one big cover.
+- **Library**: your albums as jewel cases on a shelf, spine-out on a rack, or on a turning carousel. Click a case to flip it over to its song list.
+- **Setlists**: drag albums and songs into setlists, reorder them, and play or shuffle them.
 - **Mini player**: shrink it to just the album art. The controls appear when you hover.
 - **Colours from the cover**: the background and buttons follow the album you are looking at.
 - **Equalizer you can see**: drag 12 points over a live view of the music, and save a curve for a song or a whole album.
@@ -58,6 +60,17 @@ Vibes starts with your Windows Music folder. To add others, open the gear menu a
 | Enter | Play the selected album |
 | Up / Down | Volume |
 | Esc | Clear the search, or close the equalizer or options |
+
+### Library and setlists
+
+Click the bookshelf button at the top, or press **L**. The window grows to fit.
+
+- **Shelf**, **Spines** and **Carousel** change how the albums are shown. **Sort** orders them by artist, album, year or recently added, with letter (or decade) dividers.
+- Click a case and it comes forward and turns over. Click a song on the back to play it, or drag it onto the setlist. Esc or a click outside puts it back.
+- Open **Setlist** on the right and drag cases onto it. Drag songs inside it to reorder them, or drag one out of the panel to remove it. Double-click a song to play the setlist from there.
+- Use **+** and **...** to make, rename, clear or delete setlists.
+
+No music yet? **Options > Folders > Load demo library** makes 24 made-up albums with short tunes to try it with.
 
 ### Mini player
 
@@ -97,7 +110,7 @@ Your music is only changed when you save something in the tag and artwork editor
 
 ## Build it yourself
 
-You need [Rust](https://rustup.rs) and the Visual Studio C++ build tools.
+You need [Rust](https://rustup.rs). On Windows you also need the Visual Studio C++ build tools.
 
 ```powershell
 git clone https://github.com/AlliedVera/Vibes-player.git
@@ -105,10 +118,12 @@ cd Vibes-player
 cargo build --release
 ```
 
-The result is `target\release\vibes.exe`.
+The result is `target\release\vibes.exe` on Windows and `target/release/vibes` on macOS.
 
 To make the portable exe and the installer, also install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run `.\release.ps1`. Both end up in `dist`.
 
 While developing, set the environment variable `VIBES_PROFILE=test` to keep your real settings separate. You can also pass music folders on the command line: `vibes.exe D:\Music E:\More`.
+
+A few more variables help with testing: `VIBES_DEMO=1` loads the demo library, `VIBES_VIEW=3` starts in the library, `VIBES_LIB_MODE=0|1|2` picks shelf, spines or carousel, and `VIBES_SETLIST=1` opens the setlist. `VIBES_SHOT=shot.png` saves a picture of the window after `VIBES_SHOT_DELAY` seconds (4 by default) and quits.
 
 Made with [egui](https://github.com/emilk/egui), [rodio](https://github.com/RustAudio/rodio), [Symphonia](https://github.com/pdeljanov/Symphonia) and [lofty](https://github.com/Serial-ATA/lofty-rs).

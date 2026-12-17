@@ -1,12 +1,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod demo;
 mod eq;
 mod eq_ui;
 mod library;
 mod loudness;
 mod search;
+mod shelf;
 mod spectrum;
+#[cfg(windows)]
+mod win;
+#[cfg(not(windows))]
+#[path = "win_other.rs"]
 mod win;
 
 use audio::Audio;
@@ -48,6 +54,8 @@ fn accent_bright() -> Color32 {
 const EDGE: u8 = 52;
 const BALANCE_TIP: &str = "Adjusts the volume so songs are equally loud";
 const DIM: Color32 = Color32::from_rgb(150, 150, 162);
+/// Height kept free at the top for the macOS window buttons, which sit over our content.
+const MAC_INSET: f32 = if cfg!(target_os = "macos") { 28.0 } else { 0.0 };
 
 // ------------------------------------------------------------------ config
 
@@ -66,7 +74,7 @@ struct Config {
     show_list: bool,
     repeat: u8, // 0 off, 1 all, 2 one
     last_album: String,
-    view: u8,      // 0 coverflow, 1 big art, 2 mini
+    view: u8,      // 0 coverflow, 1 big art, 2 mini, 3 library
     last_full: u8, // last non-mini view
     normal_size: [f32; 2],
     mini_size: [f32; 2],
@@ -75,6 +83,15 @@ struct Config {
     /// loudness to aim for, in LUFS after the volume slider
     balance_target: Option<f32>,
     eq_on: bool,
+    /// library: 0 shelf, 1 spines, 2 carousel
+    lib_mode: u8,
+    /// library order: 0 artist, 1 album, 2 year, 3 recently added
+    lib_sort: u8,
+    lib_desc: bool,
+    lib_size: [f32; 2],
+    setlist_open: bool,
+    playlists: Vec<shelf::Playlist>,
+    playlist: usize,
     eq2_default: eq::Curve,
     eq2_tracks: HashMap<String, eq::Curve>, // key = file path
     eq2_albums: HashMap<String, eq::Curve>, // key = album_key
@@ -90,13 +107,14 @@ struct Config {
 impl Default for Config {
     fn default() -> Self {
         let mut folders = vec![];
-        if let Ok(p) = std::env::var("USERPROFILE") {
+        // Windows keeps the home folder in USERPROFILE, macOS and Linux in HOME
+        if let Ok(p) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
             let m = PathBuf::from(p).join("Music");
             if m.is_dir() {
                 folders.push(Source { path: m, enabled: true });
             }
         }
-        Self { folders, volume: 0.8, on_top: false, show_list: true, repeat: 0, last_album: String::new(), view: 0, last_full: 0, normal_size: [345.0, 525.0], mini_size: [250.0, 250.0], balance: false, balance_target: None, eq_on: true, eq_default: [0.0; 12], eq_tracks: HashMap::new(), eq_albums: HashMap::new(), eq2_default: eq::Curve::default(), eq2_tracks: HashMap::new(), eq2_albums: HashMap::new() }
+        Self { folders, volume: 0.8, on_top: false, show_list: true, repeat: 0, last_album: String::new(), view: 0, last_full: 0, normal_size: [345.0, 525.0], mini_size: [250.0, 250.0], balance: false, balance_target: None, eq_on: true, lib_mode: 0, lib_sort: 0, lib_desc: false, lib_size: [1180.0, 780.0], setlist_open: false, playlists: vec![], playlist: 0, eq_default: [0.0; 12], eq_tracks: HashMap::new(), eq_albums: HashMap::new(), eq2_default: eq::Curve::default(), eq2_tracks: HashMap::new(), eq2_albums: HashMap::new() }
     }
 }
 
@@ -283,6 +301,11 @@ enum Cover {
 
 // ------------------------------------------------------------------ app
 
+struct DemoJob {
+    rx: Receiver<Result<PathBuf, String>>,
+    progress: Arc<AtomicUsize>,
+}
+
 struct ScanJob {
     rx: Receiver<Vec<Track>>,
     progress: Arc<AtomicUsize>,
@@ -341,6 +364,10 @@ struct App {
     editor: Option<Editor>,
     status: String,
     pending_drop_art: Option<Vec<u8>>,
+    lib: shelf::Lib,
+    demo: Option<DemoJob>,
+    /// a folder was added while a scan was running: scan again when it ends
+    rescan: bool,
 }
 
 fn setup_style(ctx: &egui::Context) {
@@ -455,6 +482,9 @@ impl App {
             editor: None,
             status: String::new(),
             pending_drop_art: None,
+            lib: Default::default(),
+            demo: None,
+            rescan: false,
         };
         // folders passed on the command line are added as sources
         for a in std::env::args().skip(1) {
@@ -505,6 +535,7 @@ impl App {
     fn rebuild(&mut self, keep: Option<String>) {
         let keep = keep.or_else(|| self.current_album_key());
         self.albums = build_albums(&self.tracks);
+        self.lib.dirty = true;
         self.view = (0..self.albums.len()).collect();
         self.refresh_search(); // results hold album indices
         self.cf_target = keep
@@ -550,13 +581,61 @@ impl App {
         }
     }
 
-    fn poll_scan(&mut self) {
+    fn demo_dir() -> Option<PathBuf> {
+        portable_dir().or_else(|| eframe::storage_dir(&app_name())).map(|d| d.join("Demo Library"))
+    }
+
+    /// Write the made-up albums in the background, then add their folder.
+    fn start_demo(&mut self, ctx: &egui::Context) {
+        if self.demo.is_some() {
+            return;
+        }
+        let Some(dir) = Self::demo_dir() else {
+            self.status = "No place to put the demo library".into();
+            return;
+        };
+        let progress = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (p2, ctx2) = (progress.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let r = demo::generate(&dir, &p2).map(|_| dir);
+            let _ = tx.send(r);
+            ctx2.request_repaint();
+        });
+        self.demo = Some(DemoJob { rx, progress });
+    }
+
+    fn poll_demo(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.demo else { return };
+        ctx.request_repaint_after(Duration::from_millis(200));
+        let Ok(r) = job.rx.try_recv() else { return };
+        self.demo = None;
+        match r {
+            Ok(dir) => {
+                match self.cfg.folders.iter_mut().find(|f| f.path == dir) {
+                    Some(f) => f.enabled = true,
+                    None => self.cfg.folders.push(Source { path: dir, enabled: true }),
+                }
+                if self.scan.is_some() {
+                    self.rescan = true;
+                } else {
+                    self.start_scan(ctx);
+                }
+            }
+            Err(e) => self.status = format!("Demo library: {e}"),
+        }
+    }
+
+    fn poll_scan(&mut self, ctx: &egui::Context) {
         let done = self.scan.as_ref().and_then(|s| s.rx.try_recv().ok());
         if let Some(t) = done {
             self.scan = None;
             self.tracks = t;
             self.rebuild(None);
             self.save_cache();
+            if std::mem::take(&mut self.rescan) {
+                self.start_scan(ctx);
+            }
         }
     }
 
@@ -864,10 +943,22 @@ impl App {
                 i.key_pressed(Key::ArrowDown),
             )
         });
-        let n = self.view.len();
+        let lib_key = ctx.input(|i| i.key_pressed(Key::L));
+        if lib_key {
+            let v = if self.cfg.view == 3 { self.cfg.last_full } else { 3 };
+            self.set_view(ctx, v);
+        }
         if space {
             self.toggle_pause();
         }
+        if up || down {
+            let v = (self.audio.volume + if up { 0.05 } else { -0.05 }).clamp(0.0, 1.0);
+            self.user_volume(v);
+        }
+        if self.cfg.view == 3 {
+            return; // the library uses the arrows and Enter itself
+        }
+        let n = self.view.len();
         if left && self.cf_target > 0 {
             self.cf_target -= 1;
         }
@@ -879,16 +970,12 @@ impl App {
                 self.play_album(ai, 0);
             }
         }
-        if up || down {
-            let v = (self.audio.volume + if up { 0.05 } else { -0.05 }).clamp(0.0, 1.0);
-            self.user_volume(v);
-        }
     }
 
     fn top_bar(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
-            let w = (ui.available_width() - 190.0).clamp(80.0, 190.0);
+            let w = (ui.available_width() - 230.0).clamp(70.0, 190.0);
             self.search_box(ui, w);
             if glass_button(ui, "List", self.cfg.show_list).on_hover_text("Show / hide track list").clicked() {
                 self.cfg.show_list = !self.cfg.show_list;
@@ -901,6 +988,9 @@ impl App {
             if icon_button(ui, vi, false, false).on_hover_text(tip).clicked() {
                 let v = if self.cfg.view == 0 { 1 } else { 0 };
                 self.set_view(&ctx, v);
+            }
+            if icon_button(ui, Icon::Library, false, false).on_hover_text("Library and setlists (L)").clicked() {
+                self.set_view(&ctx, 3);
             }
             // right-aligned group: gear is always the right-most button
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -944,7 +1034,7 @@ impl App {
         let painter = ui.painter_at(rect);
         if n == 0 {
             let msg = if self.tracks.is_empty() && self.scan.is_none() {
-                "Open Settings to add your music folders"
+                "Open Settings to add music folders, or load the demo library"
             } else if self.scan.is_some() {
                 "Scanning..."
             } else {
@@ -1333,7 +1423,14 @@ impl App {
                         if ui.button("Rescan").clicked() {
                             changed = true;
                         }
+                        let demo_on = Self::demo_dir().is_some_and(|d| self.cfg.folders.iter().any(|f| f.path == d && f.enabled));
+                        if !demo_on && ui.add_enabled(self.demo.is_none(), egui::Button::new("Load demo library")).on_hover_text("24 made-up albums with short tunes, for trying things out").clicked() {
+                            self.start_demo(ctx);
+                        }
                     });
+                    if let Some(d) = &self.demo {
+                        ui.label(format!("Making demo albums... {} / {}", d.progress.load(Ordering::Relaxed), demo::total_files()));
+                    }
                     if let Some(s) = &self.scan {
                         ui.label(format!("Scanning... {} files", s.progress.load(Ordering::Relaxed)));
                     } else {
@@ -1763,12 +1860,13 @@ enum Icon {
     Collapse,
     Expand,
     Close,
+    Library,
     Volume(f32),
 }
 
 fn icon_size(icon: Icon, big: bool) -> egui::Vec2 {
     match icon {
-        Icon::Gear | Icon::ViewArt | Icon::ViewFlow | Icon::Collapse | Icon::Expand | Icon::Close => vec2(34.0, 30.0),
+        Icon::Gear | Icon::ViewArt | Icon::ViewFlow | Icon::Collapse | Icon::Expand | Icon::Close | Icon::Library => vec2(34.0, 30.0),
         Icon::Shuffle | Icon::Repeat | Icon::RepeatOne => vec2(42.0, 30.0),
         _ if big => vec2(50.0, 38.0),
         _ => vec2(40.0, 34.0),
@@ -1914,6 +2012,7 @@ fn paint_icon_button(p: &egui::Painter, rect: Rect, resp: &Response, icon: Icon,
                 round_line(p, vec![tip - v(s * 4.8, 0.0), tip, tip - v(0.0, s * 4.8)], w, col);
             }
         }
+        Icon::Library => shelf::paint_library_icon(p, c, k, col),
         Icon::Close => {
             round_line(p, vec![pt(-5.0, -5.0), pt(5.0, 5.0)], w, col);
             round_line(p, vec![pt(-5.0, 5.0), pt(5.0, -5.0)], w, col);
@@ -1927,28 +2026,42 @@ fn paint_icon_button(p: &egui::Painter, rect: Rect, resp: &Response, icon: Icon,
 impl App {
     fn set_view(&mut self, ctx: &egui::Context, v: u8) {
         use egui::ViewportCommand as C;
-        let from_mini = self.cfg.view == 2;
+        let from = self.cfg.view;
         let size = ctx.input(|i| i.viewport().inner_rect).map(|r| [r.width(), r.height()]);
-        if v == 2 && !from_mini {
-            if let Some(s) = size {
-                self.cfg.normal_size = s;
+        // each kind of view keeps its own window size
+        if let Some(s) = size {
+            match from {
+                2 => self.cfg.mini_size = [s[0].min(s[1]); 2],
+                3 => self.cfg.lib_size = s,
+                _ => self.cfg.normal_size = s,
             }
-            self.show_settings = false;
-            if self.audio.has_track() {
-                self.follow_playing();
-            }
-            win::set_mini(true);
-            ctx.send_viewport_cmd(C::Decorations(false));
-            ctx.send_viewport_cmd(C::MinInnerSize(vec2(120.0, 120.0)));
-            ctx.send_viewport_cmd(C::InnerSize(vec2(self.cfg.mini_size[0], self.cfg.mini_size[1])));
-        } else if v != 2 && from_mini {
-            if let Some(s) = size {
-                self.cfg.mini_size = [s[0].min(s[1]); 2];
-            }
+        }
+        if from == 2 && v != 2 {
             win::set_mini(false);
             ctx.send_viewport_cmd(C::Decorations(true));
-            ctx.send_viewport_cmd(C::MinInnerSize(vec2(300.0, 280.0)));
-            ctx.send_viewport_cmd(C::InnerSize(vec2(self.cfg.normal_size[0], self.cfg.normal_size[1])));
+        }
+        match v {
+            2 if from != 2 => {
+                self.show_settings = false;
+                if self.audio.has_track() {
+                    self.follow_playing();
+                }
+                win::set_mini(true);
+                ctx.send_viewport_cmd(C::Decorations(false));
+                ctx.send_viewport_cmd(C::MinInnerSize(vec2(120.0, 120.0)));
+                ctx.send_viewport_cmd(C::InnerSize(vec2(self.cfg.mini_size[0], self.cfg.mini_size[1])));
+            }
+            3 if from != 3 => {
+                self.show_settings = false;
+                self.eq_open = false;
+                ctx.send_viewport_cmd(C::MinInnerSize(vec2(720.0, 520.0)));
+                ctx.send_viewport_cmd(C::InnerSize(vec2(self.cfg.lib_size[0], self.cfg.lib_size[1])));
+            }
+            0 | 1 if from >= 2 => {
+                ctx.send_viewport_cmd(C::MinInnerSize(vec2(300.0, 280.0)));
+                ctx.send_viewport_cmd(C::InnerSize(vec2(self.cfg.normal_size[0], self.cfg.normal_size[1])));
+            }
+            _ => {}
         }
         self.cfg.view = v;
         self.mini_since = None;
@@ -2248,9 +2361,66 @@ impl App {
     }
 }
 
+impl App {
+    /// For development. VIBES_DEMO=1 loads the demo library, VIBES_VIEW=3 starts in the library,
+    /// VIBES_LIB_MODE picks its view, VIBES_SETLIST=1 opens the setlist. VIBES_SHOT=file.png saves a picture of the window after
+    /// VIBES_SHOT_DELAY seconds (VIBES_SHOT_OPEN=1 opens the first album first), then quits.
+    fn dev_hooks(&mut self, ctx: &egui::Context) {
+        let first = !ctx.data(|d| d.get_temp::<bool>(egui::Id::new("dev_started")).unwrap_or(false));
+        if first {
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("dev_started"), true));
+            if std::env::var("VIBES_DEMO").is_ok() {
+                self.start_demo(ctx);
+            }
+            if let Some(v) = std::env::var("VIBES_VIEW").ok().and_then(|s| s.parse().ok()) {
+                self.set_view(ctx, v);
+            }
+            if let Some(m) = std::env::var("VIBES_LIB_MODE").ok().and_then(|s| s.parse().ok()) {
+                self.cfg.lib_mode = m;
+            }
+            if std::env::var("VIBES_SETLIST").is_ok() {
+                // open the setlist, and give an empty one a few songs to look at
+                self.cfg.setlist_open = true;
+                if self.cfg.playlists.iter().all(|p| p.tracks.is_empty()) {
+                    let songs: Vec<PathBuf> = self.albums.iter().take(2).flat_map(|a| a.tracks.iter().map(|&t| self.tracks[t].path.clone())).collect();
+                    self.cfg.playlists = vec![shelf::Playlist { name: "Friday set".into(), tracks: songs }];
+                }
+            }
+        }
+        let Ok(path) = std::env::var("VIBES_SHOT") else { return };
+        let now = ctx.input(|i| i.time);
+        let delay: f64 = std::env::var("VIBES_SHOT_DELAY").ok().and_then(|s| s.parse().ok()).unwrap_or(4.0);
+        // VIBES_SHOT_OPEN = seconds before the picture to open the first album
+        let lead: Option<f64> = std::env::var("VIBES_SHOT_OPEN").ok().and_then(|s| s.parse().ok());
+        if let Some(lead) = lead.filter(|l| now > delay - l && self.lib.open.is_none() && self.cfg.view == 3) {
+            if let Some(&ai) = self.lib.order.first() {
+                let phi0 = if self.cfg.lib_mode == 1 { -std::f32::consts::FRAC_PI_2 } else { 0.0 };
+                let _ = lead;
+                self.lib.open = Some(shelf::Open { ai, from: Rect::from_min_size(pos2(40.0, 120.0), vec2(120.0, 110.0)), phi0, t: 0.0, closing: false });
+            }
+        }
+        let asked = ctx.data(|d| d.get_temp::<bool>(egui::Id::new("dev_shot")).unwrap_or(false));
+        if now > delay && !asked {
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("dev_shot"), true));
+            let ctx2 = ctx.clone();
+            ctx.request_screenshot(move |img| {
+                let [w, h] = img.size();
+                let bytes: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
+                if let Some(buf) = image::RgbaImage::from_raw(w as u32, h as u32, bytes) {
+                    let _ = buf.save(&path);
+                }
+                ctx2.send_viewport_cmd(egui::ViewportCommand::Close);
+                ctx2.request_repaint();
+            });
+        }
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
+}
+
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_scan();
+        self.poll_scan(ctx);
+        self.poll_demo(ctx);
         self.poll_covers(ctx);
         self.poll_save();
         if std::mem::take(&mut self.balance_wanted) {
@@ -2289,12 +2459,26 @@ impl eframe::App for App {
 
         self.paint_ambient(ui, &ctx);
 
+        // macOS draws its window buttons over the top of our content; keep that strip clear
+        if MAC_INSET > 0.0 {
+            egui::Panel::top("mac_titlebar").exact_size(MAC_INSET).frame(egui::Frame::new()).show_separator_line(false).show_inside(ui, |_| {});
+        }
+
         egui::Panel::bottom("controls")
             .frame(glass_frame(20))
             .show_separator_line(false)
             .show_inside(ui, |ui| {
                 self.controls(ui, &ctx);
             });
+
+        if self.cfg.view == 3 {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 6)))
+                .show_inside(ui, |ui| self.library_view(ui, &ctx));
+            self.editor_window(&ctx);
+            self.dev_hooks(&ctx);
+            return;
+        }
 
         // the graph needs the height in a small window; the list comes back when the equaliser closes
         let room = !self.eq_open || ui.max_rect().height() > 480.0;
@@ -2338,6 +2522,7 @@ impl eframe::App for App {
         });
 
         self.editor_window(&ctx);
+        self.dev_hooks(&ctx);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -2355,14 +2540,18 @@ fn main() -> eframe::Result {
     if portable.is_none() {
         win::mark_running();
     }
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("Vibes")
+        .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default())
+        .with_transparent(true)
+        .with_inner_size([345.0, 525.0])
+        .with_min_inner_size([300.0, 280.0]);
+    // macOS: let the backdrop run under a see-through title bar, like most Mac apps
+    #[cfg(target_os = "macos")]
+    let viewport = viewport.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);
     let opts = eframe::NativeOptions {
         persistence_path: portable.map(|d| d.join("app.ron")),
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Vibes")
-            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default())
-            .with_transparent(true)
-            .with_inner_size([345.0, 525.0])
-            .with_min_inner_size([300.0, 280.0]),
+        viewport,
         persist_window: true,
         ..Default::default()
     };
