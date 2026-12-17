@@ -1,4 +1,4 @@
-//! The library: albums as jewel cases on shelves, on spine-out racks or on a turning carousel.
+//! The library: albums as jewel cases on shelves, standing spine-out, or lying flat in piles.
 //! Clicking a case brings it forward and flips it over to the song list on its back.
 //! Albums and songs can be dragged onto the setlist panel on the right.
 
@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use std::path::Path;
 
-pub const MODES: [&str; 3] = ["Shelf", "Spines", "Carousel"];
+pub const MODES: [&str; 3] = ["Shelf", "Spines", "Stacks"];
 pub const SORTS: [&str; 4] = ["Artist", "Album", "Year", "Recently added"];
 
 /// Jewel case width : height (142 x 125 mm).
@@ -63,16 +63,13 @@ pub struct Lib {
     /// on-screen rect of each visible case this frame, so a closing case flies to the right spot
     slots: HashMap<usize, Rect>,
     visible: HashSet<String>,
-    /// carousel position, in slots
-    car_pos: f32,
-    car_target: f32,
-    car_acc: f32,
     renaming: Option<String>,
-    /// album (and its rect) a carousel right-click was on
-    menu_ai: Option<(usize, Rect)>,
     /// loaded case pictures, by album key and part
     pub art_tex: HashMap<(String, u8), TextureHandle>,
     pub art_editor: Option<crate::case_art::ArtEditor>,
+    /// text recognition running on a back picture: album key and the answer to come
+    pub ocr: Option<(String, std::sync::mpsc::Receiver<Result<Vec<crate::ocr::Line>, String>>)>,
+    pub ocr_msg: Option<(String, String)>,
 }
 
 /// What the right-click menu on a case asked for.
@@ -136,10 +133,6 @@ impl CaseBox {
         let w = h * CASE_ASPECT;
         CaseBox { c, w, h, d: w * DEPTH, phi, tilt: 0.0, focal: h * 4.5 }
     }
-    fn tilted(mut self, tilt: f32) -> Self {
-        self.tilt = tilt;
-        self
-    }
     /// Point on a face: `u` across it and `v` down it, as seen when that face is turned to us.
     fn local(&self, face: Face, u: f32, v: f32) -> [f32; 3] {
         let (hw, hh, hd) = (self.w / 2.0, self.h / 2.0, self.d / 2.0);
@@ -172,15 +165,6 @@ impl CaseBox {
     /// Width on screen of a face, measured across its middle.
     fn face_width(&self, face: Face) -> f32 {
         (self.pt(face, 1.0, 0.5) - self.pt(face, 0.0, 0.5)).length()
-    }
-    fn bounds(&self) -> Rect {
-        let mut r = Rect::NOTHING;
-        for f in [Face::Front, Face::Back] {
-            for p in self.corners(f) {
-                r.extend_with(p);
-            }
-        }
-        r
     }
     fn poly(&self, p: &egui::Painter, face: Face, uv: &[(f32, f32)], fill: Color32) {
         let mut pts: Vec<Pos2> = uv.iter().map(|&(u, v)| self.pt(face, u, v)).collect();
@@ -374,7 +358,7 @@ struct Flow {
 }
 
 /// Lay albums and letter dividers out left to right, wrapping onto new shelves.
-fn flow(slots: Vec<Slot>, width: f32, item_w: f32, item_h: f32, div_w: f32, gap: f32, plank: f32) -> Flow {
+fn flow(slots: Vec<Slot>, width: f32, item_w: f32, item_h: f32, div_w: f32, gap: f32, plank: f32, group_rows: bool) -> Flow {
     let pad = 22.0;
     let head = item_h * 0.2; // room for divider tabs and lifted cases
     let row_h = head + item_h + plank + 26.0;
@@ -386,7 +370,8 @@ fn flow(slots: Vec<Slot>, width: f32, item_w: f32, item_h: f32, div_w: f32, gap:
         let w = w_of(s);
         // a divider never ends a shelf on its own
         let need = if matches!(s, Slot::Divider(_)) { w + gap + slots.get(i + 1).map(w_of).unwrap_or(0.0) } else { w };
-        if x > pad && x + need > right {
+        let new_group = group_rows && matches!(s, Slot::Divider(_));
+        if x > pad && (x + need > right || new_group) {
             x = pad;
             row += 1;
         }
@@ -401,6 +386,78 @@ fn flow(slots: Vec<Slot>, width: f32, item_w: f32, item_h: f32, div_w: f32, gap:
     let rows = if items.is_empty() { 0 } else { row + 1 };
     let shelves = (0..rows).map(|r| r as f32 * row_h + head + item_h + 14.0).collect();
     Flow { items, shelves, height: rows as f32 * row_h + pad }
+}
+
+/// Cases lying flat, spine out, in one pile per group. A group too big for one pile
+/// becomes several piles side by side. The group's name goes on the shelf edge under it,
+/// as a `Divider` whose rect is that label.
+fn stacks(groups: Vec<(String, Vec<usize>)>, width: f32, spine_w: f32, spine_h: f32, per_pile: usize, plank: f32) -> Flow {
+    let pad = 22.0;
+    let (col_gap, group_gap) = (8.0, 34.0);
+    let head = 34.0; // room above the piles for the letter of a pile and a pulled-out case
+    let right = width - pad;
+    // first share the groups out over the shelves, left to right
+    let mut rows: Vec<Vec<(f32, String, Vec<usize>)>> = vec![vec![]];
+    let mut x = pad;
+    let col_w = spine_w + col_gap;
+    let fits = |x: f32| (((right - x + col_gap) / col_w).floor() as usize).max(0);
+    for (label, albums) in groups {
+        let cols = albums.len().div_ceil(per_pile).max(1);
+        // a group that would fit on a fresh shelf is not split across two
+        if x > pad && fits(x) < cols.min(fits(pad)) {
+            rows.push(vec![]);
+            x = pad;
+        }
+        // a group too big for one shelf carries on on the next; its label goes on each part
+        let mut rest = &albums[..];
+        let mut first = true;
+        while !rest.is_empty() || first {
+            if fits(x) == 0 {
+                rows.push(vec![]);
+                x = pad;
+            }
+            let n = (fits(x).max(1) * per_pile).min(rest.len());
+            let (part, more) = rest.split_at(n);
+            let cols = part.len().div_ceil(per_pile).max(1);
+            let tag = if first || label.is_empty() { label.clone() } else { format!("{label} (cont.)") };
+            rows.last_mut().unwrap().push((x, tag, part.to_vec()));
+            x += cols as f32 * col_w - col_gap + group_gap;
+            rest = more;
+            first = false;
+            if !rest.is_empty() {
+                rows.push(vec![]);
+                x = pad;
+            }
+        }
+    }
+    // then stack each shelf only as high as its tallest pile
+    let mut items = vec![];
+    let mut shelves = vec![];
+    let mut top = 0.0;
+    for row in rows.into_iter().filter(|r| !r.is_empty()) {
+        let tallest = row.iter().map(|(_, _, a)| a.len().min(per_pile)).max().unwrap_or(1);
+        let floor = top + head + tallest as f32 * spine_h;
+        for (x, label, albums) in row {
+            let cols = albums.len().div_ceil(per_pile).max(1);
+            let gw = cols as f32 * spine_w + (cols - 1) as f32 * col_gap;
+            for (i, ai) in albums.iter().enumerate() {
+                let (c, k) = (i / per_pile, i % per_pile);
+                // the first album lies on top of the pile; a short last pile still rests on the shelf
+                let in_col = (albums.len() - c * per_pile).min(per_pile);
+                let y = floor - (in_col - k) as f32 * spine_h;
+                // piles are never quite straight
+                let jitter = ((ai.wrapping_mul(2654435761) >> 7) % 7) as f32 - 3.0;
+                let cx = x + c as f32 * (spine_w + col_gap) + jitter;
+                items.push(Placed { slot: Slot::Album(*ai), rect: Rect::from_min_size(pos2(cx, y), vec2(spine_w, spine_h)) });
+            }
+            if !label.is_empty() {
+                items.push(Placed { slot: Slot::Divider(label), rect: Rect::from_min_size(pos2(x, floor + 3.0), vec2(gw, plank - 4.0)) });
+            }
+        }
+        shelves.push(floor);
+        top = floor + plank + 30.0;
+    }
+    Flow { items, shelves, height: top + pad }
 }
 
 fn paint_wall(p: &egui::Painter, r: Rect) {
@@ -521,6 +578,23 @@ impl App {
             }
             last = Some(g);
             out.push(Slot::Album(ai));
+        }
+        out
+    }
+
+    fn groups(&self) -> Vec<(String, Vec<usize>)> {
+        let mut out: Vec<(String, Vec<usize>)> = vec![];
+        for &ai in &self.lib.order {
+            let g = self.group_of(ai);
+            match out.last_mut() {
+                Some((last, list)) if *last == g => list.push(ai),
+                _ => out.push((g, vec![ai])),
+            }
+        }
+        // "recently added" has no groups: pile them up in tens
+        if out.len() == 1 && out[0].0.is_empty() {
+            let all = out.pop().unwrap().1;
+            out = all.chunks(10).map(|c| (String::new(), c.to_vec())).collect();
         }
         out
     }
@@ -646,9 +720,9 @@ impl App {
         let mut child = ui.new_child(egui::UiBuilder::new().id_salt("lib_content").max_rect(content));
         child.set_clip_rect(content);
         match self.cfg.lib_mode {
-            1 => self.shelf_view(&mut child, ctx, content, true),
-            2 => self.carousel_view(&mut child, ctx, content),
-            _ => self.shelf_view(&mut child, ctx, content, false),
+            2 => self.shelf_view(&mut child, ctx, content, 2),
+            1 => self.shelf_view(&mut child, ctx, content, 1),
+            _ => self.shelf_view(&mut child, ctx, content, 0),
         }
         ui.painter().rect_stroke(content, 14.0, Stroke::new(1.0, Color32::from_white_alpha(EDGE)), egui::StrokeKind::Inside);
 
@@ -661,6 +735,7 @@ impl App {
         self.open_case_overlay(ui, ctx, content);
         self.drag_ghost(ctx, if sw > 1.0 { Some(panel) } else { None });
 
+        self.poll_ocr(ctx);
         self.art_editor_window(ctx);
 
         // keep at most a few hundred covers decoded
@@ -709,6 +784,13 @@ impl App {
             if glass_button(ui, dir, false).on_hover_text("Reverse the order").clicked() {
                 self.cfg.lib_desc = !self.cfg.lib_desc;
             }
+            // shelf and spines can start each group on a row of its own (stacks always group)
+            if self.cfg.lib_mode != 2 && self.cfg.lib_sort != 3 {
+                let what = if self.cfg.lib_sort == 2 { "Row per decade" } else { "Row per letter" };
+                if glass_button(ui, what, self.cfg.lib_rows).on_hover_text("Start each group on a new row").clicked() {
+                    self.cfg.lib_rows = !self.cfg.lib_rows;
+                }
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let n = self.cfg.playlists.get(self.cfg.playlist).map(|p| p.tracks.len()).unwrap_or(0);
                 let label = if n > 0 { format!("Setlist ({n})") } else { "Setlist".into() };
@@ -722,7 +804,10 @@ impl App {
 
     // ---- shelf and spines --------------------------------------------------
 
-    fn shelf_view(&mut self, ui: &mut Ui, ctx: &egui::Context, area: Rect, spines: bool) {
+    /// mode 0: cases facing out, 1: spines standing up, 2: spines in flat piles
+    fn shelf_view(&mut self, ui: &mut Ui, ctx: &egui::Context, area: Rect, mode: u8) {
+        let spines = mode != 0;
+        let flat = mode == 2;
         if self.albums.is_empty() {
             self.empty_library(ui, area);
             return;
@@ -737,7 +822,16 @@ impl App {
         };
         let div_w = if spines { 26.0 } else { 24.0 };
         let plank = 18.0;
-        let lay = flow(self.slots(), w, item_w, item_h, div_w, gap, plank);
+        let lay = if flat {
+            // a case on its back, spine out: as long as the case is tall
+            let sw = (w / 6.0).clamp(150.0, 230.0);
+            let sh = (sw * DEPTH * 142.0 / 125.0 * 1.25).max(15.0);
+            let per = (((area.height() - 60.0) / 2.0 - 70.0) / sh).floor().clamp(5.0, 14.0) as usize;
+            stacks(self.groups(), w, sw, sh, per, plank)
+        } else {
+            flow(self.slots(), w, item_w, item_h, div_w, gap, plank, self.cfg.lib_rows && self.cfg.lib_sort != 3)
+        };
+        let item_h = if flat { 120.0 } else { item_h };
         let interactive = self.lib.open.is_none();
         let open_ai = self.lib.open.as_ref().map(|o| o.ai);
         let dragging_album = match self.lib.drag {
@@ -749,7 +843,7 @@ impl App {
         let mut menu: Option<(usize, MenuAct, Rect)> = None;
         let mut drag_start: Option<usize> = None;
         let scroll = egui::ScrollArea::vertical()
-            .id_salt(if spines { "spines" } else { "shelf" })
+            .id_salt(("shelf_mode", mode))
             .auto_shrink([false, false])
             .scroll_source(egui::scroll_area::ScrollSource { mouse_wheel: interactive, ..Default::default() });
         scroll.show_viewport(ui, |ui, vp| {
@@ -770,7 +864,13 @@ impl App {
                 let r = it.rect.translate(origin.to_vec2());
                 match it.slot {
                     Slot::Divider(ref label) => {
-                        if spines {
+                        if flat {
+                            // a label tacked to the shelf edge under the pile
+                            let g = p.layout_no_wrap(label.clone(), FontId::proportional(13.0), Color32::from_gray(35));
+                            let tag = Rect::from_min_size(pos2(r.left(), r.top()), vec2(g.size().x + 14.0, r.height()));
+                            p.rect_filled(tag, 3.0, Color32::from_rgb(214, 200, 172));
+                            p.galley(tag.center() - g.size() / 2.0, g, Color32::from_gray(35));
+                        } else if spines {
                             let tab = Rect::from_min_max(r.min - vec2(0.0, 2.0), r.max);
                             p.rect_filled(tab, 3.0, Color32::from_rgb(210, 196, 170));
                             spine_text(&p, tab.center(), label, 14.0, Color32::from_gray(40), tab.height() - 8.0);
@@ -794,6 +894,12 @@ impl App {
                         if away {
                             // the gap where the case was taken from
                             p.rect_stroke(r.shrink(2.0), 3.0, Stroke::new(1.0, Color32::from_white_alpha(25)), egui::StrokeKind::Inside);
+                        } else if flat {
+                            // pulled a little out of the pile
+                            self.paint_spine_flat(&p, r.translate(vec2(-10.0 * lift, 0.0)), ai, &look, lift);
+                            if hov {
+                                hovered_label = Some((ai, r));
+                            }
                         } else if spines {
                             self.paint_spine(&p, r.translate(vec2(0.0, -16.0 * lift)), ai, &look, lift);
                             if hov {
@@ -835,6 +941,8 @@ impl App {
             if let Some((ai, r)) = hovered_label {
                 let h = (item_h * 0.8).min(150.0);
                 let pr = Rect::from_center_size(pos2(r.center().x, r.top() - h * 0.5 - 24.0), vec2(h * CASE_ASPECT, h));
+                // a pile is low, so its peek may need to go below it instead
+                let pr = if flat && pr.top() < area.top() + 8.0 { pr.translate(vec2(0.0, r.bottom() - pr.top() + 30.0)) } else { pr };
                 let pr = pr.translate(vec2((area.left() + 8.0 - pr.left()).max(0.0) + (area.right() - 22.0 - pr.right()).min(0.0), 0.0));
                 let pr = pr.translate(vec2(0.0, (area.top() + 8.0 - pr.top()).max(0.0)));
                 let top = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("spine_peek")));
@@ -882,6 +990,36 @@ impl App {
         p.line_segment([pos2(band.left() + 1.5, band.top()), pos2(band.left() + 1.5, band.bottom())], Stroke::new(1.0, Color32::from_white_alpha(60)));
     }
 
+    /// A spine of a case lying flat: the standing spine turned a quarter, so its text runs left to right.
+    fn paint_spine_flat(&self, p: &egui::Painter, r: Rect, ai: usize, look: &Look, lift: f32) {
+        p.rect_filled(r.translate(vec2(0.0, 1.5)), 1.5, Color32::from_black_alpha(90));
+        p.rect_filled(r, 1.5, Color32::from_rgb(18, 18, 21));
+        let band = r.shrink2(vec2(3.0, 1.5));
+        let light = 0.85 + 0.15 * lift;
+        if let Some(t) = look.spine {
+            // the picture is upright: its top goes to the left, its left edge to the bottom
+            let g = Color32::from_gray((255.0 * light) as u8);
+            let mut mesh = egui::Mesh::with_texture(t);
+            for (pt, uv) in [(band.left_top(), (1.0, 0.0)), (band.right_top(), (1.0, 1.0)), (band.right_bottom(), (0.0, 1.0)), (band.left_bottom(), (0.0, 0.0))] {
+                mesh.vertices.push(egui::epaint::Vertex { pos: pt, uv: pos2(uv.0, uv.1), color: g });
+            }
+            mesh.indices.extend([0, 1, 2, 0, 2, 3]);
+            p.add(Shape::mesh(mesh));
+        } else {
+            p.rect_filled(band, 1.0, shade_col(look.tint, light));
+            let fg = text_on(look.tint);
+            let year = self.lib.meta[ai].year;
+            let yw = if year > 0 { 22.0 } else { 0.0 };
+            let size = (band.height() * 0.72).clamp(8.0, 12.0);
+            elided(p, pos2(band.left() + 6.0, band.center().y), &look.label, size, fg, band.width() - 12.0 - yw);
+            if year > 0 {
+                p.text(pos2(band.right() - 5.0, band.center().y), Align2::RIGHT_CENTER, format!("{:02}", year % 100), FontId::proportional(size * 0.85), fg.gamma_multiply(0.8));
+            }
+        }
+        // the light catches the top edge
+        p.line_segment([pos2(band.left(), band.top() + 0.5), pos2(band.right(), band.top() + 0.5)], Stroke::new(1.0, Color32::from_white_alpha(55)));
+    }
+
     fn empty_library(&mut self, ui: &mut Ui, area: Rect) {
         let p = ui.painter().clone();
         let msg = if self.scan.is_some() { "Scanning..." } else { "No albums yet" };
@@ -894,185 +1032,6 @@ impl App {
             }
             if self.demo.is_some() {
                 p.text(area.center() + vec2(0.0, 44.0), Align2::CENTER_CENTER, "Making demo albums...", FontId::proportional(13.0), DIM);
-            }
-        }
-    }
-
-    // ---- carousel -----------------------------------------------------------
-
-    fn carousel_view(&mut self, ui: &mut Ui, ctx: &egui::Context, area: Rect) {
-        let n = self.lib.order.len();
-        if n == 0 {
-            self.empty_library(ui, area);
-            return;
-        }
-        let interactive = self.lib.open.is_none();
-        let resp = ui.interact(area, ui.id().with("carousel"), if interactive { Sense::click_and_drag() } else { Sense::hover() });
-        let r_x = (area.width() * 0.38).min(area.height() * 0.85);
-        let case_h = (area.height() * 0.36).min(r_x * 0.5).max(70.0);
-        // as many slots around the ring as fit side by side; a bigger library scrolls through them
-        let slots = ((2.0 * PI * r_x / (case_h * CASE_ASPECT * 0.92)).floor() as usize).clamp(6, 28).min(n.max(1));
-        let step = 2.0 * PI / slots as f32;
-        let wrap = |d: f32| (d + n as f32 / 2.0).rem_euclid(n as f32) - n as f32 / 2.0;
-
-        // input: drag, wheel and arrow keys turn the ring
-        if interactive && self.lib.drag.is_none() {
-            if resp.dragged() {
-                self.lib.car_pos -= resp.drag_delta().x / (r_x * step * 1.1);
-                self.lib.car_target = self.lib.car_pos;
-            }
-            if resp.drag_stopped() {
-                let v = resp.drag_delta().x;
-                self.lib.car_target = (self.lib.car_pos - v * 0.02).round();
-            }
-            if resp.hovered() {
-                let d = ctx.input(|i| i.smooth_scroll_delta);
-                self.lib.car_acc += d.x + d.y;
-                while self.lib.car_acc <= -30.0 {
-                    self.lib.car_acc += 30.0;
-                    self.lib.car_target += 1.0;
-                }
-                while self.lib.car_acc >= 30.0 {
-                    self.lib.car_acc -= 30.0;
-                    self.lib.car_target -= 1.0;
-                }
-            }
-            if !ctx.egui_wants_keyboard_input() {
-                ctx.input(|i| {
-                    if i.key_pressed(Key::ArrowLeft) {
-                        self.lib.car_target -= 1.0;
-                    }
-                    if i.key_pressed(Key::ArrowRight) {
-                        self.lib.car_target += 1.0;
-                    }
-                });
-            }
-        }
-        if !resp.dragged() {
-            let dt = ctx.input(|i| i.stable_dt).min(0.05);
-            let diff = self.lib.car_target - self.lib.car_pos;
-            if diff.abs() < 0.002 {
-                self.lib.car_pos = self.lib.car_target;
-            } else {
-                self.lib.car_pos += diff * (1.0 - (-dt * 8.0).exp());
-                ctx.request_repaint();
-            }
-        }
-        let pos = self.lib.car_pos;
-
-        // the rack: a turntable seen from a little above
-        let p = ui.painter().clone();
-        let c = pos2(area.center().x, area.top() + area.height() * 0.47);
-        let r_y = r_x * 0.16;
-        let base_y = c.y + case_h * 0.5 + 6.0;
-        let disc = |dy: f32, rx: f32, ry: f32, col: Color32| {
-            let pts: Vec<Pos2> = (0..64).map(|i| {
-                let a = i as f32 / 64.0 * 2.0 * PI;
-                pos2(c.x + rx * a.cos(), base_y + dy + ry * a.sin())
-            }).collect();
-            p.add(Shape::convex_polygon(pts, col, Stroke::new(1.0, Color32::from_white_alpha(18))));
-        };
-        disc(18.0, r_x * 1.2, r_y * 1.25 + 10.0, Color32::from_black_alpha(90));
-        disc(10.0, r_x * 1.12, r_y * 1.15 + 8.0, Color32::from_rgb(40, 30, 24));
-        disc(0.0, r_x * 1.12, r_y * 1.15 + 8.0, Color32::from_rgb(70, 50, 36));
-        // centre pole, drawn between the back and the front half of the ring
-        let pole = Rect::from_min_max(pos2(c.x - 5.0, base_y - case_h * 1.25), pos2(c.x + 5.0, base_y));
-        let paint_pole = |p: &egui::Painter| {
-            p.rect_filled(pole, 3.0, Color32::from_rgb(120, 120, 128));
-            p.rect_filled(Rect::from_center_size(pos2(c.x, pole.top()), vec2(22.0, 8.0)), 4.0, Color32::from_rgb(150, 150, 158));
-        };
-        let mut pole_done = false;
-
-        // draw back to front
-        let mut items: Vec<(usize, f32)> = vec![];
-        for (k, &ai) in self.lib.order.iter().enumerate() {
-            let d = wrap(k as f32 - pos);
-            if d.abs() > slots as f32 / 2.0 - 0.02 {
-                continue;
-            }
-            items.push((ai, d));
-        }
-        items.sort_by(|a, b| (b.1 * step).cos().total_cmp(&(a.1 * step).cos()).reverse());
-        let mut hits: Vec<(usize, Rect, f32)> = vec![];
-        let open_ai = self.lib.open.as_ref().map(|o| o.ai);
-        for &(ai, d) in &items {
-            self.request_cover(ai);
-            let th = d * step;
-            let z = th.cos(); // 1 = facing us
-            if z > 0.0 && !pole_done {
-                paint_pole(&p);
-                pole_done = true;
-            }
-            let scale = 0.62 + 0.38 * (z + 1.0) / 2.0;
-            let h = case_h * scale;
-            let cx = c.x + r_x * th.sin();
-            let cy = base_y - h * 0.5 + r_y * z - 4.0;
-            let light = 0.45 + 0.55 * ((z + 1.0) / 2.0).powf(1.3);
-            if Some(ai) == open_ai {
-                continue;
-            }
-            let b = CaseBox::new(pos2(cx, cy), h, th).tilted(0.2);
-            let rect = b.bounds();
-            // a little shadow on the turntable
-            p.rect_filled(Rect::from_center_size(pos2(cx, cy + h * 0.5 + 2.0), vec2(rect.width(), 5.0)), 3.0, Color32::from_black_alpha((60.0 * z.max(0.2)) as u8));
-            let look = self.look(ctx, ai);
-            paint_case(&p, &b, &look, light);
-            if z > 0.0 {
-                hits.push((ai, rect, d));
-            }
-            if d.abs() < 0.5 {
-                self.lib.slots.insert(ai, rect);
-            }
-        }
-
-        if !pole_done {
-            paint_pole(&p);
-        }
-        // caption for the case at the front
-        let fi = (pos.round() as i64).rem_euclid(n as i64) as usize;
-        if let Some(&ai) = self.lib.order.get(fi) {
-            let a = &self.albums[ai];
-            let y = (base_y + r_y * 1.15 + 34.0).min(area.bottom() - 40.0);
-            p.text(pos2(c.x, y), Align2::CENTER_CENTER, &a.name, FontId::proportional(17.0), Color32::WHITE);
-            let year = self.lib.meta[ai].year;
-            let sub = if year > 0 { format!("{}  ·  {year}", a.artist) } else { a.artist.clone() };
-            p.text(pos2(c.x, y + 20.0), Align2::CENTER_CENTER, sub, FontId::proportional(13.0), DIM);
-        }
-        p.text(pos2(area.right() - 14.0, area.bottom() - 12.0), Align2::RIGHT_BOTTOM, "Drag or scroll to turn  ·  click the front case to open", FontId::proportional(11.0), Color32::from_gray(120));
-
-        if !interactive {
-            return;
-        }
-        let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
-        let hit = pointer.and_then(|pp| hits.iter().rev().find(|(_, r, _)| r.contains(pp)).copied());
-        if resp.clicked() {
-            if let Some((ai, r, d)) = hit {
-                if d.abs() < 0.5 {
-                    self.open_case(ai, r, d * step);
-                } else {
-                    self.lib.car_target = (self.lib.car_pos + d).round();
-                }
-            }
-        }
-        // right-click: the menu belongs to the case under the pointer
-        if resp.secondary_clicked() {
-            self.lib.menu_ai = hit.map(|h| (h.0, h.1));
-        }
-        if let Some((ai, r)) = self.lib.menu_ai {
-            let mut act = None;
-            resp.context_menu(|ui| act = album_menu(ui));
-            if let Some(a) = act {
-                self.album_menu_act(ctx, ai, a, r, 0.0);
-            }
-        }
-        // dragging vertically pulls a case off the rack, towards the setlist
-        if let (Some(pp), true) = (ctx.input(|i| i.pointer.press_origin()), resp.drag_started()) {
-            let delta = ctx.input(|i| i.pointer.latest_pos()).map(|l| l - pp).unwrap_or_default();
-            if delta.y.abs() > delta.x.abs() * 1.5 {
-                if let Some((ai, _, _)) = hits.iter().rev().find(|(_, r, _)| r.contains(pp)).copied() {
-                    self.lib.drag = Some(Drag::Album(ai));
-                    self.cfg.setlist_open = true;
-                }
             }
         }
     }
@@ -1140,6 +1099,10 @@ impl App {
         let b = CaseBox::new(r.center(), r.height(), PI);
         let insert = Rect::from_two_pos(b.pt(Face::Back, BACK_ART.0, BACK_ART.2), b.pt(Face::Back, BACK_ART.1, BACK_ART.3));
         let inner = insert.shrink2(vec2(30.0, 18.0));
+        if self.has_art(ai, ART_BACK) && self.cfg.case_back_plain.contains(&self.albums[ai].key) {
+            self.case_back_picture(ui, ctx, r, insert, ai, fade);
+            return;
+        }
         // printed artwork on the back: a dark panel keeps the song list readable over it
         if self.has_art(ai, ART_BACK) {
             ui.painter().rect_filled(inner.expand(10.0), 12.0, Color32::from_black_alpha((165.0 * fade) as u8));
@@ -1212,6 +1175,86 @@ impl App {
                     }
                 });
             });
+        });
+        if let Some(n) = play {
+            self.play_album(ai, n);
+        }
+        if let Some(ti) = drag {
+            self.lib.drag = Some(Drag::Track(ti));
+            self.cfg.setlist_open = true;
+        }
+        if art {
+            self.open_art_editor(ctx, ai);
+        }
+        if add_album {
+            let paths = self.album_paths(ai);
+            self.setlist_insert(paths, None);
+            self.cfg.setlist_open = true;
+        }
+        if close {
+            if let Some(o) = self.lib.open.as_mut() {
+                o.closing = true;
+            }
+        }
+    }
+
+    /// The back as just its picture: the songs read off it can be clicked where they are printed.
+    fn case_back_picture(&mut self, ui: &mut Ui, ctx: &egui::Context, r: Rect, insert: Rect, ai: usize, fade: f32) {
+        let key = self.albums[ai].key.clone();
+        let spots = self.cfg.case_spots.get(&key).cloned().unwrap_or_default();
+        let ids = self.albums[ai].tracks.clone();
+        let playing = self.audio.has_track().then(|| self.queue.get(self.qi).map(|t| t.path.clone())).flatten();
+        let p = ui.painter().clone();
+        let mut play: Option<usize> = None;
+        let mut drag: Option<usize> = None;
+        for (i, s) in spots.iter().enumerate() {
+            let Some(n) = ids.iter().position(|&ti| self.tracks[ti].title == s.title) else { continue };
+            let ti = ids[n];
+            let [x, y, w, h] = s.rect;
+            let sr = Rect::from_min_size(insert.min + vec2(x * insert.width(), y * insert.height()), vec2(w * insert.width(), h * insert.height())).expand2(vec2(6.0, 3.0));
+            let resp = ui.interact(sr, ui.id().with(("spot", ai, i)), Sense::click_and_drag());
+            let is_cur = playing.as_ref() == Some(&self.tracks[ti].path);
+            if std::env::var("VIBES_SHOW_SPOTS").is_ok() {
+                p.rect_stroke(sr, 5.0, Stroke::new(2.0, Color32::YELLOW), egui::StrokeKind::Outside);
+            }
+            if is_cur {
+                p.rect_stroke(sr, 5.0, Stroke::new(1.5, accent_bright().gamma_multiply(fade)), egui::StrokeKind::Outside);
+            }
+            if resp.hovered() {
+                p.rect_filled(sr, 5.0, accent().gamma_multiply(0.28 * fade));
+                p.rect_stroke(sr, 5.0, Stroke::new(1.5, Color32::WHITE.gamma_multiply(0.8 * fade)), egui::StrokeKind::Outside);
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                play = Some(n);
+            }
+            if resp.drag_started() {
+                drag = Some(ti);
+            }
+            resp.on_hover_text(format!("Play {}  ·  drag onto the setlist", s.title));
+        }
+        // the buttons sit on a strip along the bottom edge of the case
+        let bar = Rect::from_center_size(pos2(r.center().x, r.bottom() - 4.0), vec2(r.width().min(560.0), 40.0));
+        p.rect_filled(bar, 20.0, Color32::from_black_alpha((190.0 * fade) as u8));
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("back_bar", ai)).max_rect(bar.shrink2(vec2(10.0, 5.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        child.set_opacity(fade);
+        let (mut add_album, mut art, mut close) = (false, false, false);
+        if glass_button(&mut child, "Play album", true).clicked() {
+            play = Some(0);
+        }
+        if glass_button(&mut child, "Add to setlist", false).clicked() {
+            add_album = true;
+        }
+        if glass_button(&mut child, "Case art...", false).clicked() {
+            art = true;
+        }
+        if spots.is_empty() {
+            child.label(egui::RichText::new("No song titles found on this picture").small().color(DIM));
+        }
+        child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if glass_button(ui, "Close", false).on_hover_text("Esc").clicked() {
+                close = true;
+            }
         });
         if let Some(n) = play {
             self.play_album(ai, n);

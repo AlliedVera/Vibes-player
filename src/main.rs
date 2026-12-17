@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod backup;
 mod case_art;
+mod ocr;
 mod demo;
 mod eq;
 mod eq_ui;
@@ -9,6 +11,7 @@ mod library;
 mod loudness;
 mod search;
 mod shelf;
+mod tray;
 mod spectrum;
 #[cfg(windows)]
 mod win;
@@ -84,17 +87,25 @@ struct Config {
     /// loudness to aim for, in LUFS after the volume slider
     balance_target: Option<f32>,
     eq_on: bool,
-    /// library: 0 shelf, 1 spines, 2 carousel
+    /// library: 0 shelf, 1 spines, 2 stacks (spines lying flat)
     lib_mode: u8,
     /// library order: 0 artist, 1 album, 2 year, 3 recently added
     lib_sort: u8,
     lib_desc: bool,
+    /// shelf and spines: each letter (or decade) starts a new row
+    lib_rows: bool,
+    /// an icon in the menu bar (macOS) or system tray (Windows)
+    tray: bool,
     lib_size: [f32; 2],
     setlist_open: bool,
     playlists: Vec<shelf::Playlist>,
     playlist: usize,
     /// album key -> which case pictures are saved (case_art::ART_*)
     case_art: HashMap<String, u8>,
+    /// album key -> songs found printed on its back picture
+    case_spots: HashMap<String, Vec<ocr::Spot>>,
+    /// albums whose case back shows just the picture, without the song list over it
+    case_back_plain: Vec<String>,
     eq2_default: eq::Curve,
     eq2_tracks: HashMap<String, eq::Curve>, // key = file path
     eq2_albums: HashMap<String, eq::Curve>, // key = album_key
@@ -117,7 +128,7 @@ impl Default for Config {
                 folders.push(Source { path: m, enabled: true });
             }
         }
-        Self { folders, volume: 0.8, on_top: false, show_list: true, repeat: 0, last_album: String::new(), view: 0, last_full: 0, normal_size: [345.0, 525.0], mini_size: [250.0, 250.0], balance: false, balance_target: None, eq_on: true, lib_mode: 0, lib_sort: 0, lib_desc: false, lib_size: [1180.0, 780.0], setlist_open: false, playlists: vec![], playlist: 0, case_art: HashMap::new(), eq_default: [0.0; 12], eq_tracks: HashMap::new(), eq_albums: HashMap::new(), eq2_default: eq::Curve::default(), eq2_tracks: HashMap::new(), eq2_albums: HashMap::new() }
+        Self { folders, volume: 0.8, on_top: false, show_list: true, repeat: 0, last_album: String::new(), view: 0, last_full: 0, normal_size: [345.0, 525.0], mini_size: [250.0, 250.0], balance: false, balance_target: None, eq_on: true, lib_mode: 0, lib_sort: 0, lib_desc: false, lib_rows: false, tray: false, lib_size: [1180.0, 780.0], setlist_open: false, playlists: vec![], playlist: 0, case_art: HashMap::new(), case_spots: HashMap::new(), case_back_plain: vec![], eq_default: [0.0; 12], eq_tracks: HashMap::new(), eq_albums: HashMap::new(), eq2_default: eq::Curve::default(), eq2_tracks: HashMap::new(), eq2_albums: HashMap::new() }
     }
 }
 
@@ -363,6 +374,8 @@ struct App {
 
     scan: Option<ScanJob>,
     show_settings: bool,
+    backup: backup::Backup,
+    tray: Option<tray::Tray>,
     settings_tab: usize,
     editor: Option<Editor>,
     status: String,
@@ -483,6 +496,8 @@ impl App {
             last_title: String::new(),
             scan: None,
             show_settings: false,
+            backup: backup::Backup::default(),
+            tray: None,
             settings_tab: 0,
             editor: None,
             status: String::new(),
@@ -821,6 +836,49 @@ impl App {
         }
         self.qi -= 1;
         self.play_current();
+    }
+
+    /// Starts or stops the tray icon to match the setting, and acts on its menu.
+    fn tick_tray(&mut self, ctx: &egui::Context) {
+        if self.cfg.tray && self.tray.is_none() {
+            match tray::Tray::new(ctx) {
+                Ok(t) => {
+                    if std::env::var("VIBES_SHOT").is_ok() {
+                        eprintln!("tray icon added");
+                    }
+                    self.tray = Some(t);
+                }
+                Err(e) => {
+                    self.status = format!("Couldn't add the icon: {e}");
+                    eprintln!("{}", self.status);
+                    self.cfg.tray = false;
+                }
+            }
+        } else if !self.cfg.tray && self.tray.is_some() {
+            self.tray = None;
+        }
+        let Some(t) = &mut self.tray else { return };
+        let song = match self.queue.get(self.qi) {
+            Some(tr) if self.audio.has_track() => {
+                if tr.artist.is_empty() { tr.title.clone() } else { format!("{}  –  {}", tr.title, tr.artist) }
+            }
+            _ => String::new(),
+        };
+        t.update(&song, self.audio.has_track() && !self.audio.is_paused());
+        for c in t.commands() {
+            use egui::ViewportCommand as V;
+            match c {
+                tray::Cmd::Show => {
+                    ctx.send_viewport_cmd(V::Visible(true));
+                    ctx.send_viewport_cmd(V::Minimized(false));
+                    ctx.send_viewport_cmd(V::Focus);
+                }
+                tray::Cmd::PlayPause => self.toggle_pause(),
+                tray::Cmd::Next => self.next(),
+                tray::Cmd::Prev => self.prev(),
+                tray::Cmd::Quit => ctx.send_viewport_cmd(V::Close),
+            }
+        }
     }
 
     fn toggle_pause(&mut self) {
@@ -1354,7 +1412,7 @@ impl App {
     }
 
     fn settings_page(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        const TABS: [&str; 4] = ["Folders", "Playback", "Window", "About"];
+        const TABS: [&str; 5] = ["Folders", "Playback", "Window", "Data", "About"];
         let mut changed = false;
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(TABS[self.settings_tab]).size(18.0).strong());
@@ -1468,7 +1526,11 @@ impl App {
                         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(lvl));
                     }
                     ui.checkbox(&mut self.cfg.show_list, "Show track list");
+                    if tray::AVAILABLE {
+                        ui.checkbox(&mut self.cfg.tray, tray::LABEL).on_hover_text("Play, pause and skip from there, and see what's playing");
+                    }
                 }
+                3 => self.backup_page(ui),
                 _ => {
                     ui.label(egui::RichText::new("Vibes").strong());
                     ui.label(egui::RichText::new("A tiny music player.").color(DIM));
@@ -2386,10 +2448,36 @@ impl App {
             if let Some(m) = std::env::var("VIBES_LIB_MODE").ok().and_then(|s| s.parse().ok()) {
                 self.cfg.lib_mode = m;
             }
+            if let Some(v) = std::env::var("VIBES_LIB_SORT").ok().and_then(|s| s.parse().ok()) {
+                self.cfg.lib_sort = v;
+            }
+            if std::env::var("VIBES_TRAY").is_ok() {
+                self.cfg.tray = true;
+            }
+            if std::env::var("VIBES_LIB_DESC").is_ok() {
+                self.cfg.lib_desc = true;
+            }
+            if let Ok(v) = std::env::var("VIBES_LIB_ROWS") {
+                self.cfg.lib_rows = v == "1";
+            }
             // VIBES_ART_SRC=picture opens the case artwork editor on the first album with it;
             // VIBES_ART_SAVE=1 also saves all three parts with the starting selection
             if let Ok(src) = std::env::var("VIBES_ART_SRC") {
                 self.lib_dev_art(ctx, &src, std::env::var("VIBES_ART_SAVE").is_ok());
+                // VIBES_ART_PLAIN=1: that album's back shows just the picture
+                if std::env::var("VIBES_ART_PLAIN").is_ok() {
+                    if let Some(&ai) = self.lib.order.first() {
+                        self.cfg.case_back_plain.push(self.albums[ai].key.clone());
+                    }
+                }
+            }
+            // VIBES_EXPORT=file.zip (VIBES_EXPORT_SONGS=1 for the songs too);
+            // VIBES_IMPORT=file.zip VIBES_IMPORT_DEST=folder
+            if let Ok(f) = std::env::var("VIBES_EXPORT") {
+                self.dev_export(PathBuf::from(f), std::env::var("VIBES_EXPORT_SONGS").is_ok());
+            }
+            if let (Ok(f), Ok(d)) = (std::env::var("VIBES_IMPORT"), std::env::var("VIBES_IMPORT_DEST")) {
+                self.dev_import(PathBuf::from(f), PathBuf::from(d));
             }
             if std::env::var("VIBES_SETLIST").is_ok() {
                 // open the setlist, and give an empty one a few songs to look at
@@ -2407,7 +2495,7 @@ impl App {
         let lead: Option<f64> = std::env::var("VIBES_SHOT_OPEN").ok().and_then(|s| s.parse().ok());
         if let Some(lead) = lead.filter(|l| now > delay - l && self.lib.open.is_none() && self.cfg.view == 3) {
             if let Some(&ai) = self.lib.order.first() {
-                let phi0 = if self.cfg.lib_mode == 1 { -std::f32::consts::FRAC_PI_2 } else { 0.0 };
+                let phi0 = if self.cfg.lib_mode != 0 { std::f32::consts::FRAC_PI_2 } else { 0.0 };
                 let _ = lead;
                 self.lib.open = Some(shelf::Open { ai, from: Rect::from_min_size(pos2(40.0, 120.0), vec2(120.0, 110.0)), phi0, t: 0.0, closing: false });
             }
@@ -2433,6 +2521,8 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_scan(ctx);
+        self.poll_backup(ctx);
+        self.tick_tray(ctx);
         self.poll_demo(ctx);
         self.poll_covers(ctx);
         self.poll_save();

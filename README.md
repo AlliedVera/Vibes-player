@@ -22,7 +22,7 @@ Vibes plays the music files you already have. There is no account and no streami
 ## Features
 
 - **Coverflow**: flick through your albums by cover, or switch to one big cover.
-- **Library**: your albums as jewel cases on a shelf, spine-out on a rack, or on a turning carousel. Click a case to flip it over to its song list.
+- **Library**: your albums as jewel cases on a shelf, spine-out on a rack, or lying flat in piles by letter. Click a case to flip it over to its song list.
 - **Setlists**: drag albums and songs into setlists, reorder them, and play or shuffle them.
 - **Mini player**: shrink it to just the album art. The controls appear when you hover.
 - **Colours from the cover**: the background and buttons follow the album you are looking at.
@@ -31,6 +31,9 @@ Vibes plays the music files you already have. There is no account and no streami
 - **Tag and artwork editor**: fix titles, artists and covers for one song or a whole album.
 - **Quick search**: type a song, artist or album and pick it from the dropdown.
 - **Several music folders**: add as many as you like and turn each one on or off.
+- **Click the songs on a scanned case back**: Vibes reads the song titles printed on a back picture, and you click them where they are printed to play.
+- **Backups**: export your settings and case art (or everything, songs included) to one file, and import it on another computer.
+- **Menu bar or tray icon**: play, pause and skip from the macOS menu bar or the Windows system tray.
 
 ## Download
 
@@ -65,11 +68,13 @@ Vibes starts with your Windows Music folder. To add others, open the gear menu a
 
 Click the bookshelf button at the top, or press **L**. The window grows to fit.
 
-- **Shelf**, **Spines** and **Carousel** change how the albums are shown. **Sort** orders them by artist, album, year or recently added, with letter (or decade) dividers.
+- **Shelf**, **Spines** and **Stacks** change how the albums are shown. Stacks lays the cases flat, one pile per letter (or decade). **Sort** orders them by artist, album, year or recently added, with letter (or decade) dividers.
+- **Row per letter** (Shelf and Spines) starts each letter on a new row.
 - Click a case and it comes forward and turns over. Click a song on the back to play it, or drag it onto the setlist. Esc or a click outside puts it back.
 - Open **Setlist** on the right and drag cases onto it. Drag songs inside it to reorder them, or drag one out of the panel to remove it. Double-click a song to play the setlist from there.
 - Use **+** and **...** to make, rename, clear or delete setlists.
 - Right-click a case (or use **Case art...** on its back) to give it your own front, spine and back. Choose, paste or drop any picture, then drag the box over the part you want. The box keeps the real shape of each part, so one scan of a tray card gives you both the back and the spine.
+- When you save a back picture, Vibes reads the song titles printed on it. Under **Back**, choose whether the opened case shows **Song list over picture** or **Just the picture**. With just the picture, click a song where it is printed to play it, or drag it onto the setlist. Reading uses the system's own text recognition, so nothing is sent anywhere.
 
 No music yet? **Options > Folders > Load demo library** makes 24 made-up albums with short tunes to try it with.
 
@@ -98,14 +103,23 @@ Turn it on in the gear menu. Vibes measures each song and moves the volume slide
 
 ## Supported files
 
-MP3, FLAC, WAV, OGG Vorbis, M4A / MP4 / AAC (including Apple Lossless), AIFF, and MKA / WebM audio.
+MP3, FLAC, WAV, OGG Vorbis, M4A / MP4 / AAC (including Apple Lossless), AIFF, CAF, and MKA / WebM audio. On a Mac, anything else macOS itself can play (AAC inside CAF, for one) is handed to macOS to decode.
+
+Folders that belong to apps, such as Logic and GarageBand sound libraries or app bundles, are skipped when scanning.
 
 Dolby Atmos (E-AC-3) and copy-protected files won't play.
 
 ## Where settings are kept
 
-- **Installed:** `%APPDATA%\Vibes`. The uninstaller asks whether to delete it.
+Everything Vibes keeps (settings, setlists, case art) is in one folder:
+
+- **Windows, installed:** `%APPDATA%\Vibes`. The uninstaller asks whether to delete it.
+- **macOS:** `~/Library/Application Support/Vibes`.
 - **Portable:** the `Vibes-data` folder next to the exe.
+
+**Options > Data** shows that folder and makes backups. **Export** saves either the settings and case art, or everything with the songs, into one `.zip`. **Import** reads such a file and asks where to put the songs before changing anything. Paths in setlists and EQ settings are updated to the new place, and this computer's window sizes are kept.
+
+To put Vibes in the menu bar (macOS) or the system tray (Windows), turn it on in **Options > Window**.
 
 Your music is only changed when you save something in the tag and artwork editor.
 
@@ -125,6 +139,6 @@ To make the portable exe and the installer, also install [Inno Setup 6](https://
 
 While developing, set the environment variable `VIBES_PROFILE=test` to keep your real settings separate. You can also pass music folders on the command line: `vibes.exe D:\Music E:\More`.
 
-A few more variables help with testing: `VIBES_DEMO=1` loads the demo library, `VIBES_VIEW=3` starts in the library, `VIBES_LIB_MODE=0|1|2` picks shelf, spines or carousel, `VIBES_SETLIST=1` opens the setlist, and `VIBES_ART_SRC=picture` opens the case artwork editor on the first album (add `VIBES_ART_SAVE=1` to save all three parts). `VIBES_SHOT=shot.png` saves a picture of the window after `VIBES_SHOT_DELAY` seconds (4 by default) and quits.
+A few more variables help with testing: `VIBES_DEMO=1` loads the demo library, `VIBES_VIEW=3` starts in the library, `VIBES_LIB_MODE=0|1|2` picks shelf, spines or stacks, `VIBES_LIB_SORT=0|1|2|3` picks the sort, `VIBES_TRAY=1` turns on the tray icon, `VIBES_EXPORT=file.zip` (with `VIBES_EXPORT_SONGS=1`) and `VIBES_IMPORT=file.zip VIBES_IMPORT_DEST=folder` run a backup or import, `VIBES_LIB_DESC=1` reverses it, `VIBES_LIB_ROWS=1` turns on a row per letter, `VIBES_SETLIST=1` opens the setlist, and `VIBES_ART_SRC=picture` opens the case artwork editor on the first album (add `VIBES_ART_SAVE=1` to save all three parts). `VIBES_SHOT=shot.png` saves a picture of the window after `VIBES_SHOT_DELAY` seconds (4 by default) and quits.
 
 Made with [egui](https://github.com/emilk/egui), [rodio](https://github.com/RustAudio/rodio), [Symphonia](https://github.com/pdeljanov/Symphonia) and [lofty](https://github.com/Serial-ATA/lofty-rs).

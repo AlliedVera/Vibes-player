@@ -229,6 +229,10 @@ impl App {
                 *self.cfg.case_art.entry(ed.key.clone()).or_default() |= ed.part;
                 self.lib.art_tex.remove(&(ed.key.clone(), ed.part));
                 ed.msg = format!("{} saved", PARTS.iter().find(|p| p.0 == ed.part).map(|p| p.1).unwrap_or(""));
+                if ed.part == ART_BACK {
+                    self.start_ocr(&ed.key);
+                    ed.msg += ". Reading the song titles on it...";
+                }
             }
             Err(e) => ed.msg = format!("Couldn't save: {e}"),
         }
@@ -242,7 +246,54 @@ impl App {
             *m &= !ed.part;
         }
         self.lib.art_tex.remove(&(ed.key.clone(), ed.part));
+        if ed.part == ART_BACK {
+            self.cfg.case_spots.remove(&ed.key);
+        }
         ed.msg = "Back to the default".into();
+    }
+
+    /// Reads the text on an album's saved back picture in the background.
+    pub(super) fn start_ocr(&mut self, key: &str) {
+        let Some(path) = art_path(key, ART_BACK) else { return };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::ocr::recognize(&path));
+        });
+        self.lib.ocr = Some((key.to_string(), rx));
+        self.lib.ocr_msg = None;
+    }
+
+    pub(super) fn poll_ocr(&mut self, ctx: &egui::Context) {
+        let Some((key, rx)) = &self.lib.ocr else { return };
+        let res = match rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(150));
+                return;
+            }
+            Err(_) => Err("Text recognition stopped".into()),
+        };
+        let key = key.clone();
+        self.lib.ocr = None;
+        let Some(ai) = self.albums.iter().position(|a| a.key == key) else { return };
+        let titles: Vec<String> = self.albums[ai].tracks.iter().map(|&t| self.tracks[t].title.clone()).collect();
+        let msg = match res {
+            Ok(lines) => {
+                let spots = crate::ocr::match_titles(&titles, &lines);
+                let n = spots.len();
+                self.cfg.case_spots.insert(key.clone(), spots);
+                if n == 0 {
+                    format!("Read {} lines of text, but none matched a song title", lines.len())
+                } else {
+                    format!("Found {n} of {} songs on the back: click them on the case", titles.len())
+                }
+            }
+            Err(e) => format!("Couldn't read the text: {e}"),
+        };
+        if std::env::var("VIBES_SHOT").is_ok() {
+            eprintln!("text on the back: {msg}");
+        }
+        self.lib.ocr_msg = Some((key, msg));
     }
 
     pub(super) fn art_editor_window(&mut self, ctx: &egui::Context) {
@@ -272,6 +323,38 @@ impl App {
                     }
                 });
                 ui.label(egui::RichText::new(hint(ed.part)).color(DIM));
+                if ed.part == ART_BACK && has {
+                    ui.add_space(4.0);
+                    let mut plain = self.cfg.case_back_plain.contains(&ed.key);
+                    ui.horizontal(|ui| {
+                        ui.label("The opened case shows");
+                        if glass_button(ui, "Song list over picture", !plain).clicked() {
+                            plain = false;
+                        }
+                        if glass_button(ui, "Just the picture", plain).on_hover_text("Click the songs printed on it to play them").clicked() {
+                            plain = true;
+                        }
+                    });
+                    self.cfg.case_back_plain.retain(|k| *k != ed.key);
+                    if plain {
+                        self.cfg.case_back_plain.push(ed.key.clone());
+                    }
+                    ui.horizontal(|ui| {
+                        let busy = self.lib.ocr.as_ref().is_some_and(|(k, _)| *k == ed.key);
+                        let found = self.cfg.case_spots.get(&ed.key).map(|v| v.len()).unwrap_or(0);
+                        let text = if busy {
+                            "Reading the song titles...".to_string()
+                        } else if let Some((_, m)) = self.lib.ocr_msg.as_ref().filter(|(k, _)| *k == ed.key) {
+                            m.clone()
+                        } else {
+                            format!("{found} songs found on the picture")
+                        };
+                        ui.label(egui::RichText::new(text).color(accent_bright()));
+                        if !busy && ui.small_button("Read again").clicked() {
+                            self.start_ocr(&ed.key);
+                        }
+                    });
+                }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     if ui.button("Choose image...").clicked() {

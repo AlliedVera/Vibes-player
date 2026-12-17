@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 pub const AUDIO_EXTS: &[&str] = &[
-    "mp3", "flac", "wav", "ogg", "oga", "m4a", "mp4", "m4b", "aac", "aif", "aiff", "mka", "webm",
+    "mp3", "mp2", "mp1", "flac", "wav", "wave", "ogg", "oga", "m4a", "m4b", "m4r", "mp4", "aac", "alac", "aif", "aiff", "aifc", "caf", "mka", "webm",
 ];
 const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "gif"];
 const COVER_NAMES: &[&str] = &["cover", "folder", "front", "album", "albumart", "art"];
@@ -112,6 +112,15 @@ pub fn read_track(path: &Path) -> Track {
     t
 }
 
+/// Folders that belong to an app rather than to the music: macOS packages (Logic projects,
+/// GarageBand songs, sample bundles) and the sound libraries music apps keep under Music.
+fn is_app_data(p: &Path) -> bool {
+    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    const PACKAGES: &[&str] = &[".bundle", ".logicx", ".band", ".app", ".photoslibrary", ".musiclibrary", ".tvlibrary", ".aupreset", ".component"];
+    const FOLDERS: &[&str] = &["audio music apps", "apple loops", "logic", "garageband", ".trash", "$recycle.bin"];
+    PACKAGES.iter().any(|e| name.ends_with(e)) || FOLDERS.contains(&name.as_str()) || name.ends_with(".nosync")
+}
+
 /// Walk all folders, reusing cached entries whose mtime+size are unchanged.
 pub fn scan(folders: &[PathBuf], cache: Vec<Track>, progress: &AtomicUsize) -> Vec<Track> {
     let mut old: HashMap<PathBuf, Track> = cache.into_iter().map(|t| (t.path.clone(), t)).collect();
@@ -120,6 +129,7 @@ pub fn scan(folders: &[PathBuf], cache: Vec<Track>, progress: &AtomicUsize) -> V
         for entry in walkdir::WalkDir::new(root)
             .follow_links(true)
             .into_iter()
+            .filter_entry(|e| e.depth() == 0 || !is_app_data(e.path()))
             .filter_map(|e| e.ok())
         {
             if !entry.file_type().is_file() || !is_audio(entry.path()) {

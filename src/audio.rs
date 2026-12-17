@@ -1,11 +1,87 @@
 //! Thin wrapper over rodio: one output device, one player at a time.
 
+use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+/// Name of the system's current output device.
+fn default_device_name() -> Option<String> {
+    let d = rodio::cpal::default_host().default_output_device()?;
+    d.description().ok().map(|x| x.name().to_string())
+}
+
+/// Opens the default output. rodio asks for 50 ms buffers, which some devices refuse
+/// (AirPods take at most 960 frames), so ask for what the device says it can do.
+fn open_sink(broken: Arc<AtomicBool>) -> Result<MixerDeviceSink, String> {
+    let on_error = move |_e: rodio::cpal::Error| broken.store(true, Ordering::Relaxed);
+    if let Some(dev) = rodio::cpal::default_host().default_output_device() {
+        if let Ok(cfg) = dev.default_output_config() {
+            let want = cfg.sample_rate() / 50; // 20 ms
+            let size = match cfg.buffer_size() {
+                rodio::cpal::SupportedBufferSize::Range { min, max } => rodio::cpal::BufferSize::Fixed(want.clamp(*min, *max)),
+                rodio::cpal::SupportedBufferSize::Unknown => rodio::cpal::BufferSize::Default,
+            };
+            for size in [size, rodio::cpal::BufferSize::Default] {
+                if let Ok(b) = DeviceSinkBuilder::from_device(dev.clone()) {
+                    if let Ok(s) = b.with_buffer_size(size).with_error_callback(on_error.clone()).open_stream() {
+                        return Ok(s);
+                    }
+                }
+            }
+        }
+    }
+    DeviceSinkBuilder::open_default_sink().map_err(|e| format!("audio device: {e}"))
+}
+
+fn decode(path: &Path) -> Result<Decoder<std::io::BufReader<std::fs::File>>, String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut b = Decoder::builder().with_data(std::io::BufReader::new(file)).with_byte_len(len).with_seekable(true);
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        b = b.with_hint(&ext.to_ascii_lowercase());
+    }
+    b.build().map_err(|e| format!("can't decode: {e}"))
+}
+
+/// On a Mac, have Core Audio turn a file into a temporary WAV. Kept for the session,
+/// so playing it again (or seeking) is instant.
+#[cfg(target_os = "macos")]
+fn system_decode(path: &Path) -> Option<std::path::PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut h);
+    std::fs::metadata(path).ok()?.modified().ok().hash(&mut h);
+    let dir = std::env::temp_dir().join("vibes-decoded");
+    let out = dir.join(format!("{:016x}.wav", h.finish()));
+    if out.exists() {
+        return Some(out);
+    }
+    std::fs::create_dir_all(&dir).ok()?;
+    let tmp = out.with_extension("part.wav");
+    let ok = std::process::Command::new("/usr/bin/afconvert")
+        .args(["-f", "WAVE", "-d", "LEI16"])
+        .arg(path)
+        .arg(&tmp)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    (ok && std::fs::rename(&tmp, &out).is_ok()).then_some(out)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn system_decode(_path: &Path) -> Option<std::path::PathBuf> {
+    None
+}
 
 pub struct Audio {
     sink: Option<MixerDeviceSink>,
+    /// the device the sink is on, so a switch to headphones is noticed
+    device: Option<String>,
+    /// set by the output stream when it fails (a device went away)
+    broken: Arc<AtomicBool>,
     player: Option<Player>,
     pub volume: f32,
     pub eq: std::sync::Arc<crate::eq::EqShared>,
@@ -13,19 +89,31 @@ pub struct Audio {
 
 impl Audio {
     pub fn new(volume: f32) -> Self {
-        Self { sink: None, player: None, volume, eq: crate::eq::EqShared::new() }
+        Self { sink: None, device: None, broken: Arc::new(AtomicBool::new(false)), player: None, volume, eq: crate::eq::EqShared::new() }
     }
 
     pub fn play_file(&mut self, path: &Path) -> Result<(), String> {
         // stop the old track first so its file handle is released
         self.stop();
+        // a new default output (headphones plugged in) or a dead stream: start over on the current one
+        let now = default_device_name();
+        if self.broken.swap(false, Ordering::Relaxed) || now != self.device {
+            self.sink = None;
+        }
         if self.sink.is_none() {
-            let mut s = DeviceSinkBuilder::open_default_sink().map_err(|e| format!("audio device: {e}"))?;
+            let mut s = open_sink(self.broken.clone())?;
             s.log_on_drop(false);
             self.sink = Some(s);
+            self.device = now;
         }
-        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-        let dec = Decoder::try_from(file).map_err(|e| format!("can't decode: {e}"))?;
+        let dec = match decode(path) {
+            Ok(d) => d,
+            // the system decoder knows more formats (AAC inside .caf, for one)
+            Err(e) => match system_decode(path) {
+                Some(wav) => decode(&wav).map_err(|_| e)?,
+                None => return Err(e),
+            },
+        };
         let p = Player::connect_new(self.sink.as_ref().unwrap().mixer());
         p.set_volume(self.volume);
         p.append(crate::eq::EqSource::new(dec, self.eq.clone()));
@@ -71,6 +159,22 @@ impl Audio {
         self.volume = v;
         if let Some(p) = &self.player {
             p.set_volume(v);
+        }
+    }
+}
+
+#[cfg(test)]
+mod probe {
+    /// `VIBES_PROBE=file1:file2 cargo test probe -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn probe() {
+        let files = std::env::var("VIBES_PROBE").unwrap_or_default();
+        let mut a = super::Audio::new(0.05);
+        for f in files.split(':').filter(|f| !f.is_empty()) {
+            let r = a.play_file(std::path::Path::new(f));
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+            println!("{f}\n  -> {r:?}  pos {:.2}s  empty {}", a.pos(), a.finished());
         }
     }
 }
