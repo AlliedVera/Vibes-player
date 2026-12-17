@@ -329,7 +329,7 @@ struct Popup {
     asked: String,
 }
 
-const POP_SIZE: egui::Vec2 = egui::Vec2::new(380.0, 132.0);
+const POP_SIZE: egui::Vec2 = egui::Vec2::new(390.0, 152.0);
 
 struct DemoJob {
     rx: Receiver<Result<PathBuf, String>>,
@@ -1011,15 +1011,28 @@ impl App {
         let tw = x1 - x0;
         let (title, artist, album, dur) = match &cur {
             Some(t) => (t.title.clone(), t.artist.clone(), t.album.clone(), t.secs as f32),
-            None => ("Nothing playing".to_string(), String::new(), String::new(), 0.0),
+            None => ("Nothing playing".to_string(), "Press play to start listening".to_string(), String::new(), 0.0),
         };
         let top = full.top() + pad;
         // room on the right of the title for the "open the window" button
         let open = Rect::from_min_size(pos2(x1 - 30.0, top - 2.0), vec2(30.0, 26.0));
-        elided(&p, pos2(x0, top + 9.0), &title, 15.0, Color32::from_gray(245), open.left() - x0 - 6.0);
-        elided(&p, pos2(x0, top + 29.0), &artist, 13.0, DIM, open.left() - x0 - 6.0);
+        // buttons sit on the cover's bottom edge, the seek bar a clear gap above them,
+        // and the lines of text centred in the space that is left
+        let (small, big) = (icon_size(Icon::Next, false), icon_size(Icon::Play, true));
+        let cy = cover.bottom() - big.y / 2.0;
+        let bar = Rect::from_center_size(pos2(x0 + tw / 2.0, cy - big.y / 2.0 - 16.0), vec2(tw, 14.0));
+        let mut lines: Vec<(&str, f32, Color32, f32)> = vec![(&title, 15.0, Color32::from_gray(245), 20.0)];
+        if !artist.is_empty() {
+            lines.push((&artist, 13.0, DIM, 19.0));
+        }
         if !album.is_empty() && album != title {
-            elided(&p, pos2(x0, top + 46.0), &album, 12.0, Color32::from_gray(110), tw);
+            lines.push((&album, 12.0, Color32::from_gray(110), 17.0));
+        }
+        let total: f32 = lines.iter().map(|l| l.3).sum();
+        let mut y = top + ((bar.top() - top - total) / 2.0).max(0.0);
+        for (text, size, col, h) in lines {
+            elided(&p, pos2(x0, y + h / 2.0), text, size, col, open.left() - x0 - 6.0);
+            y += h;
         }
         if icon_button_at(ui, open, Icon::Expand, None, "pop_open").on_hover_text("Open Vibes").clicked() {
             show = true;
@@ -1028,7 +1041,6 @@ impl App {
         // seek bar
         let pos = self.audio.pos();
         let frac = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) } else { 0.0 };
-        let bar = Rect::from_min_size(pos2(x0, top + 58.0), vec2(tw, 14.0));
         let resp = ui.interact(bar, egui::Id::new("pop_seek"), Sense::click_and_drag());
         let shown = self.pop.seek.unwrap_or(frac);
         let track = Rect::from_center_size(bar.center(), vec2(bar.width(), 4.0));
@@ -1048,9 +1060,7 @@ impl App {
         }
 
         // buttons, with the time on the right
-        let (small, big) = (icon_size(Icon::Next, false), icon_size(Icon::Play, true));
-        let cy = full.bottom() - pad - big.y / 2.0;
-        let r_prev = Rect::from_center_size(pos2(x0 + small.x / 2.0 - 4.0, cy), small);
+        let r_prev = Rect::from_center_size(pos2(x0 + small.x / 2.0, cy), small);
         let r_play = Rect::from_center_size(pos2(r_prev.right() + 5.0 + big.x / 2.0, cy), big);
         let r_next = Rect::from_center_size(pos2(r_play.right() + 5.0 + small.x / 2.0, cy), small);
         if icon_button_at(ui, r_prev, Icon::Prev, None, "pop_prev").clicked() {
