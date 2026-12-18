@@ -5,6 +5,7 @@ mod backup;
 mod case_art;
 mod ocr;
 mod demo;
+mod dolby;
 mod eq;
 mod eq_ui;
 mod library;

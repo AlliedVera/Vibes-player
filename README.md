@@ -107,7 +107,7 @@ MP3, FLAC, WAV, OGG Vorbis, M4A / MP4 / AAC (including Apple Lossless), AIFF, CA
 
 Folders that belong to apps, such as Logic and GarageBand sound libraries or app bundles, are skipped when scanning.
 
-Dolby Atmos (E-AC-3) and copy-protected files won't play.
+Dolby Digital and Dolby Digital Plus in M4A / MP4 play too, including Dolby Atmos music. Vibes plays the 5.1 mix inside them, mixed down to stereo; the Atmos height and object sound needs Dolby's own decoder. Copy-protected files won't play.
 
 ## Where settings are kept
 
@@ -141,4 +141,4 @@ While developing, set the environment variable `VIBES_PROFILE=test` to keep your
 
 A few more variables help with testing: `VIBES_DEMO=1` loads the demo library, `VIBES_VIEW=3` starts in the library, `VIBES_LIB_MODE=0|1|2` picks shelf, spines or stacks, `VIBES_LIB_SORT=0|1|2|3` picks the sort, `VIBES_TRAY=1` turns on the tray icon, `VIBES_EXPORT=file.zip` (with `VIBES_EXPORT_SONGS=1`) and `VIBES_IMPORT=file.zip VIBES_IMPORT_DEST=folder` run a backup or import, `VIBES_LIB_DESC=1` reverses it, `VIBES_LIB_ROWS=1` turns on a row per letter, `VIBES_SETLIST=1` opens the setlist, and `VIBES_ART_SRC=picture` opens the case artwork editor on the first album (add `VIBES_ART_SAVE=1` to save all three parts). `VIBES_SHOT=shot.png` saves a picture of the window after `VIBES_SHOT_DELAY` seconds (4 by default) and quits.
 
-Made with [egui](https://github.com/emilk/egui), [rodio](https://github.com/RustAudio/rodio), [Symphonia](https://github.com/pdeljanov/Symphonia) and [lofty](https://github.com/Serial-ATA/lofty-rs).
+Made with [egui](https://github.com/emilk/egui), [rodio](https://github.com/RustAudio/rodio), [Symphonia](https://github.com/pdeljanov/Symphonia), [lofty](https://github.com/Serial-ATA/lofty-rs) and [filmcraft-ac3](https://crates.io/crates/filmcraft-ac3).

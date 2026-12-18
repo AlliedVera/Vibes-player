@@ -1,7 +1,7 @@
 //! Thin wrapper over rodio: one output device, one player at a time.
 
 use rodio::cpal::traits::{DeviceTrait, HostTrait};
-use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
+use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -76,6 +76,24 @@ fn system_decode(_path: &Path) -> Option<std::path::PathBuf> {
     None
 }
 
+pub type AnySource = Box<dyn Source<Item = f32> + Send>;
+
+/// A decoder for any file Vibes plays: symphonia first, then our own for Dolby audio, then (on a
+/// Mac) the system's.
+pub fn open(path: &Path) -> Result<AnySource, String> {
+    let e = match decode(path) {
+        Ok(d) => return Ok(Box::new(d)),
+        Err(e) => e,
+    };
+    if let Ok(d) = crate::dolby::DolbySource::open(path) {
+        return Ok(Box::new(d));
+    }
+    match system_decode(path) {
+        Some(wav) => Ok(Box::new(decode(&wav).map_err(|_| e)?)),
+        None => Err(e),
+    }
+}
+
 pub struct Audio {
     sink: Option<MixerDeviceSink>,
     /// the device the sink is on, so a switch to headphones is noticed
@@ -106,14 +124,7 @@ impl Audio {
             self.sink = Some(s);
             self.device = now;
         }
-        let dec = match decode(path) {
-            Ok(d) => d,
-            // the system decoder knows more formats (AAC inside .caf, for one)
-            Err(e) => match system_decode(path) {
-                Some(wav) => decode(&wav).map_err(|_| e)?,
-                None => return Err(e),
-            },
-        };
+        let dec = open(path)?;
         let p = Player::connect_new(self.sink.as_ref().unwrap().mixer());
         p.set_volume(self.volume);
         p.append(crate::eq::EqSource::new(dec, self.eq.clone()));
