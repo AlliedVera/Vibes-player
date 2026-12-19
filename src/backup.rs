@@ -54,12 +54,8 @@ pub struct Backup {
     msg: String,
 }
 
-pub fn data_dir() -> Option<PathBuf> {
-    portable_dir().or_else(|| eframe::storage_dir(&app_name()))
-}
-
 fn art_dir() -> Option<PathBuf> {
-    data_dir().map(|d| d.join("Case Art"))
+    crate::data::data_dir().map(|d| d.join("Case Art"))
 }
 
 fn human(bytes: u64) -> String {
@@ -73,7 +69,7 @@ fn human(bytes: u64) -> String {
     }
 }
 
-fn open_in_files(p: &Path) {
+pub(crate) fn open_in_files(p: &Path) {
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg(p).spawn();
     #[cfg(windows)]
@@ -380,9 +376,9 @@ impl App {
                         *self.cfg.case_art.entry(k).or_default() |= v;
                     }
                     self.cfg.case_spots.extend(c.case_spots);
-                    for k in c.case_back_plain {
-                        if !self.cfg.case_back_plain.contains(&k) {
-                            self.cfg.case_back_plain.push(k);
+                    for k in c.case_back_list {
+                        if !self.cfg.case_back_list.contains(&k) {
+                            self.cfg.case_back_list.push(k);
                         }
                     }
                     for p in c.playlists {
@@ -422,19 +418,8 @@ impl App {
         if self.backup.song_bytes.is_none() {
             self.backup.song_bytes = Some(self.tracks.iter().map(|t| t.size).sum());
         }
-        if let Some(d) = data_dir() {
-            ui.label("Settings, setlists and case art are kept together in one folder.");
-            ui.horizontal(|ui| {
-                ui.add(egui::Label::new(egui::RichText::new(d.to_string_lossy()).small().color(DIM)).truncate());
-            });
-            let pics = art_dir().and_then(|d| std::fs::read_dir(d).ok()).map(|r| r.count()).unwrap_or(0);
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(format!("{pics} case pictures")).color(DIM));
-                if ui.small_button(if cfg!(target_os = "macos") { "Show in Finder" } else { "Open folder" }).clicked() {
-                    open_in_files(&d);
-                }
-            });
-        }
+        self.data_folder_ui(ui);
+        ui.add_space(4.0);
         ui.separator();
 
         if let Some(job) = &self.backup.job {

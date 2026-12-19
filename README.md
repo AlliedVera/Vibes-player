@@ -70,11 +70,40 @@ Click the bookshelf button at the top, or press **L**. The window grows to fit.
 
 - **Shelf**, **Spines** and **Stacks** change how the albums are shown. Stacks lays the cases flat, one pile per letter (or decade). **Sort** orders them by artist, album, year or recently added, with letter (or decade) dividers.
 - **Row per letter** (Shelf and Spines) starts each letter on a new row.
-- Click a case and it comes forward and turns over. Click a song on the back to play it, or drag it onto the setlist. Esc or a click outside puts it back.
+- Click a case and it comes forward and turns over. Click a song on the back to play it, or drag it onto the setlist. Drag the case itself to turn it round and look at its sides and front; let go and it settles on whichever side is nearer, and a click on the front turns it back over. Esc or a click outside puts it back.
 - Open **Setlist** on the right and drag cases onto it. Drag songs inside it to reorder them, or drag one out of the panel to remove it. Double-click a song to play the setlist from there.
 - Use **+** and **...** to make, rename, clear or delete setlists.
 - Right-click a case (or use **Case art...** on its back) to give it your own front, spine and back. Choose, paste or drop any picture, then drag the box over the part you want. The box keeps the real shape of each part, so one scan of a tray card gives you both the back and the spine.
-- When you save a back picture, Vibes reads the song titles printed on it. Under **Back**, choose whether the opened case shows **Song list over picture** or **Just the picture**. With just the picture, click a song where it is printed to play it, or drag it onto the setlist. Reading uses the system's own text recognition, so nothing is sent anywhere.
+- With a back picture, the opened case shows that picture, and you click a song where it is printed to play it (or drag it onto the setlist). When you save a back picture, Vibes reads the song titles printed on it. Reading uses the system's own text recognition, so nothing is sent anywhere.
+- Handwritten or fancy titles often can't be read. In **Case art > Songs**, pick a song and drag a box around it on the picture; Vibes moves on to the next one. Boxes you draw stay when the picture is read again. The same tab can show a song list over the picture instead.
+- No picture of the back or spine? On the **Back** or **Spine** tab of **Case art**, pick one Vibes prints for you: Dark, Paper or Cover for the back, Black, Paper or Bands for the spine. A printed back's songs can be clicked and dragged straight away, with nothing to mark. A picture you add later takes its place.
+
+#### CDs, cassettes and records
+
+Each album can come on a **CD**, a **Cassette** or **Vinyl**. Pick one from **Comes on** when you right-click a case or in **Case art**. Every format is shown at its real size next to the others.
+
+- **On the shelves:** each format gets its own labelled shelves: CDs first, then cassettes, then records. Records stand in bins, one per letter. Scroll over a bin to flip through it. In Spines, records stand spine-out like on a record shelf, and the last cassette in a run leans on the one next to it. Stacks makes a separate pile for each format.
+- **Wear:** the more you play an album, the more it shows. Drag a CD sideways to turn it over and see scratches on its shiny side. Records get scuffs, dust and spindle marks on each side they're played on. A cassette's label yellows, smudges and starts to peel.
+- **Play counts:** the plain song list on the back shows how many times each song was played. **Song list** / **Back picture** on the back switches between that list and the printed picture. A song counts once half of it (or 4 minutes) has been heard.
+- **Old albums** from before 1983, when CDs came out, start as vinyl. **Comes on** still changes it.
+- **Stats** in Settings shows time played, your top 5, 10 or 15 songs, albums and artists, and numbers about your library, such as how many albums have full case art or none.
+- **Find album details online** (right-click a case, or the gear menu in the player) searches MusicBrainz, the free music database, and shows matching albums with their covers. Pick the right one, tick what to use, and Vibes writes the album name, artist, year, song names and numbers into the music files. The cover and the format it comes on are kept in Vibes's data folder.
+- **Albums with missing details** (Settings > Playback): albums with no tags, no year or no cover can be looked up in the background. **Suggest** (the default) offers what it found under **Found online** in the library toolbar. **Fill in by itself** fills only the gaps when the match is sure: same name, artist and number of songs. **Off** only looks albums up when you ask.
+- **Updates:** Vibes checks the project's GitHub releases at most once a day (Settings > About). An **Update** button appears when there is a newer version. The installed copy runs the new setup quietly and starts again; the portable exe replaces itself. Releases need files named like `Vibes-0.2.0-setup.exe` and `Vibes-0.2.0-portable.exe`.
+- **Show** (in the library toolbar) picks All, CDs, Cassettes or Records. With All you can also choose **All together, records behind the CDs**, which mixes the formats on the same shelves.
+- **CD:** click the left half of the front to open the case. The disc sits in the tray and the booklet is inside the lid. Click the disc to play it. An album with several discs shows CD 1, CD 2 and so on.
+- **Cassette:** click the left half of the front, or **Take the tape out** on the back. The tape comes out with its songs underneath. Click it to play that side, or drag it sideways to turn it to the other side.
+- **Vinyl:** click the front, or **Take the record out** on the back. One or two records slide out of the sleeve. Click one to play its side, or drag it sideways to turn it over. Sides run A, B, C, D. Without disc tags, long albums are split across more records.
+- With no picture of the disc, tape or record label, Vibes prints one from the album's name, artist and colours. To use your own, add it in **Case art > Disc / Tape / Record**.
+- **Booklet:** in **Case art > Booklet**, add scanned pages or drop them on the window. **Booklet** on the back of the case or inside the lid opens them like a real booklet: use the arrow keys or click a page to turn it. A PDF opens in your PDF viewer.
+
+#### Tempo, key and form
+
+Right-click a case or a song and choose **Find tempo, key and form**. The song that is playing is checked on its own. When the song list is wide enough, it shows the result as "120 BPM · Am". Hover over it for the form, for example A B A C A. These are estimates from listening to the audio. They are often right for steady pop and rock and can be off for free-tempo or changing music. Results are kept in `analysis.json` in the data folder.
+
+#### Files without tags
+
+A song with no tags is named from its file. For example, `03 - Artist - Title.mp3` gives track 3, the artist and the title, and `1-07 Title` gives disc 1, track 7. Add or change tags any time from **Tags and artwork**.
 
 No music yet? **Options > Folders > Load demo library** makes 24 made-up albums with short tunes to try it with.
 
@@ -111,13 +140,15 @@ Dolby Digital and Dolby Digital Plus in M4A / MP4 play too, including Dolby Atmo
 
 ## Where settings are kept
 
-Everything Vibes keeps (settings, setlists, case art) is in one folder:
+Everything Vibes keeps (settings, EQ curves, setlists, case art) is in one data folder. By default that is:
 
 - **Windows, installed:** `%APPDATA%\Vibes`. The uninstaller asks whether to delete it.
 - **macOS:** `~/Library/Application Support/Vibes`.
 - **Portable:** the `Vibes-data` folder next to the exe.
 
-**Options > Data** shows that folder and makes backups. **Export** saves either the settings and case art, or everything with the songs, into one `.zip`. **Import** reads such a file and asks where to put the songs before changing anything. Paths in setlists and EQ settings are updated to the new place, and this computer's window sizes are kept.
+You can keep it anywhere else, such as a synced folder or a USB stick: **Options > Data > Change folder...**. Pick an empty folder and your data is copied there (the old folder stays as a spare copy); pick a folder that already has Vibes data and Vibes uses that instead. Vibes restarts to switch. A newer Vibes on the same computer finds the folder by itself. On another computer, or with a fresh copy that has no music yet, choose it once (**Use data from an earlier Vibes...** in the empty library does the same). The uninstaller never touches a folder you chose.
+
+**Options > Data** also makes backups. **Export** saves either the settings and case art, or everything with the songs, into one `.zip`. **Import** reads such a file and asks where to put the songs before changing anything. Paths in setlists and EQ settings are updated to the new place, and this computer's window sizes are kept.
 
 To put Vibes in the menu bar (macOS) or the system tray (Windows), turn it on in **Options > Window**.
 

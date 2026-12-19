@@ -87,6 +87,7 @@ pub fn read_track(path: &Path) -> Track {
             .unwrap_or_default(),
         ..Default::default()
     };
+    let mut named = false;
     let parsed = Probe::open(path)
         .ok()
         .and_then(|p| p.options(ParseOptions::new().read_cover_art(false)).read().ok());
@@ -100,6 +101,7 @@ pub fn read_track(path: &Path) -> Track {
         };
         if let Some(v) = pick(&|x| x.title().map(|s| s.to_string())) {
             t.title = v;
+            named = true;
         }
         t.artist = pick(&|x| x.artist().map(|s| s.to_string())).unwrap_or_default();
         t.album = pick(&|x| x.album().map(|s| s.to_string())).unwrap_or_default();
@@ -109,7 +111,67 @@ pub fn read_track(path: &Path) -> Track {
         t.disc = tags.iter().find_map(|x| x.disk()).unwrap_or(0);
         t.year = tags.iter().find_map(|x| x.date()).map(|d| d.year as u32).unwrap_or(0);
     }
+    // no tags: make what we can of the file's name, as "03 - Artist - Title" or "1-03 Title"
+    if !named {
+        let g = guess_from_name(&t.title);
+        t.title = g.title;
+        if t.track == 0 {
+            t.track = g.track.unwrap_or(0);
+        }
+        if t.disc == 0 {
+            t.disc = g.disc.unwrap_or(0);
+        }
+        if t.artist.is_empty() {
+            t.artist = g.artist.unwrap_or_default();
+        }
+    }
     t
+}
+
+pub struct Guess {
+    pub disc: Option<u32>,
+    pub track: Option<u32>,
+    pub artist: Option<String>,
+    pub title: String,
+}
+
+/// What a file name says about a song with no tags: a disc and track number in front
+/// ("1-03", "03.", "03 -"), then "Artist - Title" or just the title.
+pub fn guess_from_name(stem: &str) -> Guess {
+    let s = stem.replace('_', " ");
+    let s = s.trim();
+    let mut g = Guess { disc: None, track: None, artist: None, title: s.to_string() };
+    let digits = s.chars().take_while(|c| c.is_ascii_digit()).count();
+    let mut rest = s;
+    if (1..=3).contains(&digits) {
+        let (num, after) = s.split_at(digits);
+        let n: u32 = num.parse().unwrap_or(0);
+        // "1-03 Title": disc 1, track 3
+        let d2 = after.strip_prefix('-').map(|a| a.chars().take_while(|c| c.is_ascii_digit()).count()).unwrap_or(0);
+        let (track, after) = if (2..=3).contains(&d2) && digits == 1 {
+            g.disc = Some(n);
+            let a = &after[1..];
+            (a[..d2].parse().unwrap_or(0), &a[d2..])
+        } else {
+            (n, after)
+        };
+        // only a number if something separates it from the title
+        let sep = after.trim_start_matches([' ', '.', '-', ')']);
+        if sep.len() < after.len() && !sep.is_empty() && track > 0 {
+            g.track = Some(track);
+            rest = sep;
+        } else {
+            g.disc = None;
+        }
+    }
+    match rest.split_once(" - ") {
+        Some((a, t)) if !a.trim().is_empty() && !t.trim().is_empty() => {
+            g.artist = Some(a.trim().to_string());
+            g.title = t.trim().to_string();
+        }
+        _ => g.title = rest.trim().to_string(),
+    }
+    g
 }
 
 /// Folders that belong to an app rather than to the music: macOS packages (Logic projects,
@@ -318,8 +380,12 @@ pub fn spawn_cover_worker(
                     ctx.request_repaint();
                     continue;
                 }
-                let mut image = None;
+                // a cover picked online (kept in the data folder) comes first
+                let mut image = crate::lookup::cover_file(&req.key).and_then(|p| std::fs::read(p).ok()).and_then(|b| thumbnail(&b));
                 for p in req.paths.iter().take(3) {
+                    if image.is_some() {
+                        break;
+                    }
                     if let Some(b) = cover_bytes(p) {
                         image = thumbnail(&b);
                         if image.is_some() {
@@ -463,6 +529,19 @@ pub fn write_folder_cover(dir: &Path, data: &[u8], mime: &MimeType) -> std::io::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_of_untagged_files() {
+        let g = guess_from_name("03 - Talking Heads - Once in a Lifetime");
+        assert_eq!((g.track, g.artist.as_deref(), g.title.as_str()), (Some(3), Some("Talking Heads"), "Once in a Lifetime"));
+        let g = guess_from_name("1-07 Heroes");
+        assert_eq!((g.disc, g.track, g.title.as_str()), (Some(1), Some(7), "Heroes"));
+        let g = guess_from_name("12. So_What");
+        assert_eq!((g.track, g.artist, g.title.as_str()), (Some(12), None, "So What"));
+        // a number that is the title, or part of it, stays
+        let g = guess_from_name("1979");
+        assert_eq!((g.track, g.title.as_str()), (None, "1979"));
+    }
 
     #[test]
     fn art_and_tags_roundtrip_on_wav() {

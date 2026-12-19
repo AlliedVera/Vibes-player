@@ -17,7 +17,6 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
-AppMutex=VibesMusicPlayer
 SetupIconFile=..\assets\vibes.ico
 UninstallDisplayIcon={app}\Vibes.exe
 UninstallDisplayName=Vibes
@@ -39,6 +38,8 @@ Name: "{autodesktop}\Vibes"; Filename: "{app}\Vibes.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\Vibes.exe"; Description: "{cm:LaunchProgram,Vibes}"; Flags: nowait postinstall skipifsilent
+; an update from inside Vibes runs this setup quietly: start Vibes again when it is done
+Filename: "{app}\Vibes.exe"; Flags: nowait; Check: WizardSilent
 
 [Code]
 { Same folder the app uses, including the VIBES_PROFILE variant for testing. }
@@ -47,6 +48,34 @@ begin
   Result := ExpandConstant('{userappdata}\Vibes');
   if GetEnv('VIBES_PROFILE') <> '' then
     Result := Result + '-' + GetEnv('VIBES_PROFILE');
+end;
+
+{ Vibes must be closed first. Run from Vibes's updater (quietly), wait for it to close by itself;
+  run by hand, ask. This replaces AppMutex, which can't wait. }
+function InitializeSetup: Boolean;
+var
+  Waited: Integer;
+begin
+  Result := True;
+  Waited := 0;
+  while CheckForMutexes('VibesMusicPlayer') do
+  begin
+    if WizardSilent then
+    begin
+      if Waited >= 30000 then
+      begin
+        Result := False;
+        Exit;
+      end;
+      Sleep(250);
+      Waited := Waited + 250;
+    end
+    else if MsgBox('Vibes is running. Close it, then click OK to go on.', mbInformation, MB_OKCANCEL) = IDCANCEL then
+    begin
+      Result := False;
+      Exit;
+    end;
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

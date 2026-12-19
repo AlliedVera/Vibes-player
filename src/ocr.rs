@@ -17,6 +17,9 @@ pub struct Line {
 pub struct Spot {
     pub title: String,
     pub rect: [f32; 4],
+    /// drawn by hand in the case art editor: reading the picture again leaves it alone
+    #[serde(default)]
+    pub manual: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -66,7 +69,15 @@ pub fn recognize(path: &Path) -> Result<Vec<Line>, String> {
     writer.WriteBytes(&bgra).map_err(e)?;
     let buf = writer.DetachBuffer().map_err(e)?;
     let bmp = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(&buf, BitmapPixelFormat::Bgra8, w as i32, h as i32, BitmapAlphaMode::Premultiplied).map_err(e)?;
-    let engine = OcrEngine::TryCreateFromUserProfileLanguages().map_err(|_| "No text recognition language is installed in Windows".to_string())?;
+    // the display language may have no text recognition pack: then use any language that has
+    // one, English first
+    let engine = OcrEngine::TryCreateFromUserProfileLanguages().ok().or_else(|| {
+        let langs: Vec<_> = OcrEngine::AvailableRecognizerLanguages().ok()?.into_iter().collect();
+        let tag = |l: &windows::Globalization::Language| l.LanguageTag().map(|t| t.to_string()).unwrap_or_default();
+        let best = langs.iter().find(|l| tag(l).starts_with("en")).or(langs.first())?;
+        OcrEngine::TryCreateFromLanguage(best).ok()
+    });
+    let engine = engine.ok_or("No text recognition language is installed in Windows")?;
     let result = engine.RecognizeAsync(&bmp).map_err(e)?.get().map_err(e)?;
     let mut out = vec![];
     for line in result.Lines().map_err(e)? {
@@ -174,7 +185,7 @@ pub fn match_titles(titles: &[String], lines: &[Line]) -> Vec<Spot> {
         }
         used_t[ti] = true;
         used_l[li] = true;
-        out.push(Spot { title: titles[ti].clone(), rect: lines[li].rect });
+        out.push(Spot { title: titles[ti].clone(), rect: lines[li].rect, manual: false });
     }
     out
 }

@@ -8,24 +8,38 @@ use image::RgbaImage;
 pub const ART_FRONT: u8 = 1;
 pub const ART_SPINE: u8 = 2;
 pub const ART_BACK: u8 = 4;
+/// the disc itself, a cassette's label, or a record's label
+pub const ART_MEDIA: u8 = 8;
 
-const PARTS: [(u8, &str); 3] = [(ART_FRONT, "Front"), (ART_SPINE, "Spine"), (ART_BACK, "Back")];
+const PARTS: [(u8, &str); 4] = [(ART_FRONT, "Front"), (ART_SPINE, "Spine"), (ART_BACK, "Back"), (ART_MEDIA, "Disc")];
 
-/// Width : height of each printed part (front booklet 120 x 120 mm, spine 6.5 x 118, tray card 138 x 118).
-fn aspect(part: u8) -> f32 {
-    match part {
-        ART_SPINE => 6.5 / 118.0,
-        ART_BACK => 138.0 / 118.0,
+use crate::media::{TAPE, VINYL};
+
+/// Width : height of each printed part. A CD: front booklet 120 x 120 mm, spine 6.5 x 118, tray
+/// card 138 x 118, the disc round. A cassette: its J-card's front and inside 64 x 103, its
+/// spine 13.6 x 103, the label on the tape 87 x 43. A record: its sleeve square, its spine a
+/// few mm, its label round.
+fn aspect(part: u8, fmt: u8) -> f32 {
+    match (part, fmt) {
+        (ART_SPINE, TAPE) => 13.6 / 103.5,
+        (ART_SPINE, VINYL) => 5.0 / 305.0,
+        (ART_SPINE, _) => 6.5 / 118.0,
+        (ART_FRONT | ART_BACK, TAPE) => 63.7 / 103.5,
+        (ART_BACK, VINYL) => 1.0,
+        (ART_BACK, _) => 138.0 / 118.0,
+        (ART_MEDIA, TAPE) => 87.0 / 43.0,
         _ => 1.0,
     }
 }
 
 /// Size the cut piece is saved at.
-fn out_size(part: u8) -> (u32, u32) {
+fn out_size(part: u8, fmt: u8) -> (u32, u32) {
+    let a = aspect(part, fmt);
     match part {
-        ART_SPINE => (44, 800),
-        ART_BACK => (940, 804),
-        _ => (800, 800),
+        ART_SPINE => ((800.0 * a).round().max(12.0) as u32, 800),
+        ART_BACK if fmt == crate::media::CD => (940, 804),
+        _ if a >= 1.0 => (1000.min((800.0 * a) as u32), (1000.min((800.0 * a) as u32) as f32 / a) as u32),
+        _ => ((800.0 * a) as u32, 800),
     }
 }
 
@@ -33,20 +47,42 @@ fn part_name(part: u8) -> &'static str {
     match part {
         ART_SPINE => "spine",
         ART_BACK => "back",
+        ART_MEDIA => "inside",
         _ => "front",
     }
 }
 
-fn hint(part: u8) -> &'static str {
-    match part {
-        ART_SPINE => "The thin strip on the hinge side. A tray card has one at each end: drag the box onto one.",
-        ART_BACK => "The tray card behind the songs, without its folded ends.",
+/// What the part is called for this format.
+fn part_label(part: u8, fmt: u8) -> &'static str {
+    match (part, fmt) {
+        (ART_MEDIA, TAPE) => "Tape",
+        (ART_MEDIA, VINYL) => "Record",
+        (ART_MEDIA, _) => "Disc",
+        (ART_FRONT, _) => "Front",
+        (ART_SPINE, _) => "Spine",
+        _ => "Back",
+    }
+}
+
+fn hint(part: u8, fmt: u8) -> &'static str {
+    match (part, fmt) {
+        (ART_SPINE, TAPE) => "The spine of the J-card, along the side of the case.",
+        (ART_SPINE, VINYL) => "The thin edge of the sleeve, where the title is printed.",
+        (ART_SPINE, _) => "The thin strip on the hinge side. A tray card has one at each end: drag the box onto one.",
+        (ART_BACK, TAPE) => "The inside of the J-card, where the songs are listed. The Songs tab then shows where each is printed.",
+        (ART_BACK, VINYL) => "The back of the sleeve. Once it is saved, the Songs tab shows where each song is printed.",
+        (ART_BACK, _) => "The tray card behind the CD, without its folded ends. Once it is saved, the Songs tab shows where each song is printed.",
+        (ART_FRONT, TAPE) => "The front of the J-card, seen through the case.",
+        (ART_FRONT, VINYL) => "The front of the sleeve.",
+        (ART_MEDIA, TAPE) => "The label stuck on the cassette.",
+        (ART_MEDIA, VINYL) => "The label in the middle of the record: put the round of it in the box.",
+        (ART_MEDIA, _) => "The printed side of the disc: put the round of it in the box.",
         _ => "The square booklet cover.",
     }
 }
 
 fn art_dir() -> Option<PathBuf> {
-    portable_dir().or_else(|| eframe::storage_dir(&app_name())).map(|d| d.join("Case Art"))
+    crate::data::data_dir().map(|d| d.join("Case Art"))
 }
 
 fn art_path(key: &str, part: u8) -> Option<PathBuf> {
@@ -79,18 +115,30 @@ pub struct ArtEditor {
     key: String,
     title: String,
     part: u8,
+    /// the album's format: CD, cassette or record
+    fmt: u8,
+    /// on the booklet tab
+    booklet: bool,
     src: Option<RgbaImage>,
     src_tex: Option<TextureHandle>,
     /// selection, in source pixels
     crop: Rect,
     grab: Option<Grab>,
     msg: String,
+    /// marking where the songs are printed on the saved back, instead of cutting a picture
+    marking: bool,
+    /// where a tab's content has to end, so the window keeps one height
+    bottom: f32,
+    /// the song whose box is drawn next
+    mark_song: usize,
+    /// where the box being drawn started, as a fraction of the picture
+    mark_from: Option<Pos2>,
 }
 
 impl ArtEditor {
     fn reset_crop(&mut self) {
         if let Some(s) = &self.src {
-            self.crop = fit(s.width() as f32, s.height() as f32, aspect(self.part));
+            self.crop = fit(s.width() as f32, s.height() as f32, aspect(self.part, self.fmt));
             // a spine is usually at one end of a tray card scan
             if self.part == ART_SPINE {
                 self.crop = self.crop.translate(vec2(-self.crop.left(), 0.0));
@@ -116,7 +164,7 @@ impl ArtEditor {
     fn clamp(&mut self) {
         let Some(s) = &self.src else { return };
         let (w, h) = (s.width() as f32, s.height() as f32);
-        let a = aspect(self.part);
+        let a = aspect(self.part, self.fmt);
         let mut cw = self.crop.width().max(4.0 * a.max(1.0));
         let mut ch = cw / a;
         if cw > w {
@@ -133,7 +181,126 @@ impl ArtEditor {
     }
 }
 
+/// Choices in one rounded track, the chosen one lit; a dot marks the ones already done.
+/// Each item: label, done, enabled. Returns the one clicked.
+fn segmented(ui: &mut Ui, salt: &str, items: &[(&str, bool, bool)], sel: usize) -> Option<usize> {
+    let font = FontId::proportional(13.5);
+    let p = ui.painter().clone();
+    let galleys: Vec<_> = items.iter().map(|it| p.layout_no_wrap(it.0.to_string(), font.clone(), Color32::WHITE)).collect();
+    let widths: Vec<f32> = galleys.iter().zip(items).map(|(g, it)| g.size().x + 32.0 + if it.1 { 12.0 } else { 0.0 }).collect();
+    let (rect, _) = ui.allocate_exact_size(vec2(widths.iter().sum::<f32>() + 6.0, 34.0), Sense::hover());
+    p.rect_filled(rect, 17.0, Color32::from_black_alpha(80));
+    p.rect_stroke(rect, 17.0, Stroke::new(1.0, Color32::from_white_alpha(28)), egui::StrokeKind::Inside);
+    let mut x = rect.left() + 3.0;
+    let mut out = None;
+    for (i, (g, &(_, done, enabled))) in galleys.into_iter().zip(items).enumerate() {
+        let seg = Rect::from_min_size(pos2(x, rect.top() + 3.0), vec2(widths[i], rect.height() - 6.0));
+        x += widths[i];
+        let resp = ui.interact(seg, ui.scope_id().with((salt, i)), if enabled { Sense::click() } else { Sense::hover() });
+        let lit = ui.ctx().animate_bool_with_time(resp.id, i == sel, 0.16);
+        if lit > 0.0 {
+            p.rect_filled(seg, 14.0, accent().gamma_multiply(lit));
+        } else if resp.hovered() && enabled {
+            p.rect_filled(seg, 14.0, Color32::from_white_alpha(16));
+        }
+        let col = if !enabled {
+            Color32::from_gray(105)
+        } else if i == sel {
+            Color32::WHITE
+        } else {
+            Color32::from_gray(200)
+        };
+        p.galley_with_override_text_color(pos2(seg.left() + 16.0, seg.center().y - g.size().y / 2.0), g, col);
+        if done {
+            p.circle_filled(pos2(seg.right() - 16.0, seg.center().y), 3.5, if i == sel { Color32::WHITE } else { DONE });
+        }
+        if !enabled {
+            resp.on_hover_text("Save a back picture first");
+        } else if resp.clicked() && i != sel {
+            out = Some(i);
+        }
+    }
+    out
+}
+
+/// Green for a part that is done.
+const DONE: Color32 = Color32::from_rgb(120, 205, 150);
+
+/// A soft box to group settings in.
+fn card() -> egui::Frame {
+    egui::Frame::new()
+        .fill(Color32::from_white_alpha(7))
+        .stroke(Stroke::new(1.0, Color32::from_white_alpha(22)))
+        .corner_radius(egui::CornerRadius::same(12))
+        .inner_margin(egui::Margin::same(12))
+}
+
+/// A rounded rectangle drawn in dashes, for a place to drop things.
+fn dashed_round_rect(p: &egui::Painter, r: Rect, radius: f32, stroke: Stroke) {
+    let mut pts = vec![];
+    let corners = [(r.right_top() + vec2(-radius, radius), -90.0), (r.right_bottom() + vec2(-radius, -radius), 0.0), (r.left_bottom() + vec2(radius, -radius), 90.0), (r.left_top() + vec2(radius, radius), 180.0)];
+    for (c, start) in corners {
+        for k in 0..=8 {
+            let a = (start + k as f32 * 90.0 / 8.0f32).to_radians();
+            pts.push(c + radius * vec2(a.cos(), a.sin()));
+        }
+    }
+    pts.push(pts[0]);
+    p.extend(Shape::dashed_line(&pts, stroke, 7.0, 5.0));
+}
+
+/// A little framed landscape: "a picture goes here".
+fn picture_glyph(p: &egui::Painter, c: Pos2, col: Color32) {
+    let r = Rect::from_center_size(c, vec2(64.0, 50.0));
+    p.rect_stroke(r, 7.0, Stroke::new(2.0, col), egui::StrokeKind::Inside);
+    p.circle_filled(r.left_top() + vec2(19.0, 16.0), 5.0, col);
+    let hill = vec![r.left_bottom() + vec2(8.0, -8.0), r.left_bottom() + vec2(26.0, -26.0), r.left_bottom() + vec2(36.0, -16.0), r.left_bottom() + vec2(44.0, -24.0), r.right_bottom() + vec2(-8.0, -8.0)];
+    p.add(Shape::line(hill, Stroke::new(2.0, col)));
+}
+
 impl App {
+    /// An album now goes by `new` instead of `old` (its name or artist changed): what Vibes keeps
+    /// for it moves along, pictures included. Nothing already kept under `new` is replaced.
+    pub(super) fn rekey_album(&mut self, old: &str, new: &str) {
+        fn take<V>(m: &mut HashMap<String, V>, old: &str, new: &str) {
+            if !m.contains_key(new) {
+                if let Some(v) = m.remove(old) {
+                    m.insert(new.to_string(), v);
+                }
+            }
+        }
+        if !self.cfg.case_art.contains_key(new) {
+            if let Some(bits) = self.cfg.case_art.remove(old) {
+                for part in [ART_FRONT, ART_SPINE, ART_BACK, ART_MEDIA] {
+                    if bits & part != 0 {
+                        if let (Some(a), Some(b)) = (art_path(old, part), art_path(new, part)) {
+                            let _ = std::fs::rename(a, b);
+                        }
+                        self.lib.art_tex.remove(&(old.to_string(), part));
+                    }
+                }
+                self.cfg.case_art.insert(new.to_string(), bits);
+            }
+        }
+        if let (Some(a), Some(b)) = (crate::lookup::cover_file(old), crate::lookup::cover_file(new)) {
+            if a.is_file() && !b.exists() {
+                let _ = std::fs::rename(a, b);
+            }
+        }
+        take(&mut self.cfg.case_spots, old, new);
+        take(&mut self.cfg.case_gen, old, new);
+        take(&mut self.cfg.case_format, old, new);
+        take(&mut self.cfg.booklets, old, new);
+        take(&mut self.cfg.eq2_albums, old, new);
+        take(&mut self.cfg.mb_release, old, new);
+        take(&mut self.cfg.meta_found, old, new);
+        take(&mut self.cfg.meta_checked, old, new);
+        if self.cfg.case_back_list.iter().any(|k| k == old) && !self.cfg.case_back_list.iter().any(|k| k == new) {
+            self.cfg.case_back_list.retain(|k| k != old);
+            self.cfg.case_back_list.push(new.to_string());
+        }
+    }
+
     pub(super) fn has_art(&self, ai: usize, part: u8) -> bool {
         self.cfg.case_art.get(&self.albums[ai].key).is_some_and(|m| m & part != 0)
     }
@@ -172,11 +339,117 @@ impl App {
             key: a.key.clone(),
             title: a.name.clone(),
             part: ART_FRONT,
+            fmt: self.fmt_of(ai),
+            booklet: false,
             src: None,
             src_tex: None,
             crop: Rect::ZERO,
             grab: None,
             msg: String::new(),
+            marking: false,
+            bottom: 0.0,
+            mark_song: 0,
+            mark_from: None,
+        });
+    }
+
+    /// The editor opened from the back of a case: on its songs if it has a back picture.
+    pub(super) fn open_art_editor_back(&mut self, ctx: &egui::Context, ai: usize) {
+        self.open_art_editor(ctx, ai);
+        let has = self.has_art(ai, ART_BACK);
+        if let Some(ed) = self.lib.art_editor.as_mut() {
+            ed.part = ART_BACK;
+            ed.marking = has;
+        }
+    }
+
+    /// Files dropped while the editor is on its booklet tab become pages. True if taken.
+    pub(super) fn art_editor_takes_pages(&mut self, files: &[PathBuf]) -> bool {
+        let Some(ed) = self.lib.art_editor.as_ref().filter(|e| e.booklet) else { return false };
+        let ai = ed.ai;
+        let msg = match self.add_booklet_pages(ai, files) {
+            Ok(0) => "Only pictures and PDFs can be booklet pages".to_string(),
+            Ok(n) => format!("Added {n} page{}", if n == 1 { "" } else { "s" }),
+            Err(e) => format!("Couldn't add it: {e}"),
+        };
+        if let Some(ed) = self.lib.art_editor.as_mut() {
+            ed.msg = msg;
+        }
+        true
+    }
+
+    /// The booklet: its pages, added from pictures or a PDF, and a way to read it.
+    fn booklet_tab(&mut self, ui: &mut Ui, ctx: &egui::Context, ed: &mut ArtEditor) {
+        ui.label(egui::RichText::new("Scanned pages or a PDF. Pages are read here like an open booklet; a PDF opens in your PDF viewer.").size(12.5).color(DIM));
+        ui.add_space(8.0);
+        let pages = self.booklet_pages(ed.ai);
+        let w = ui.available_width();
+        let (zone, _) = ui.allocate_exact_size(vec2(w, (ed.bottom - ui.cursor().top() - 44.0).max(200.0)), Sense::hover());
+        let dropping = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let p = ui.painter().clone();
+        p.rect_filled(zone, 14.0, Color32::from_white_alpha(if dropping { 18 } else { 6 }));
+        dashed_round_rect(&p, zone.shrink(0.5), 14.0, Stroke::new(1.2, if dropping { accent_bright() } else { Color32::from_white_alpha(34) }));
+        if pages.is_empty() {
+            picture_glyph(&p, zone.center() - vec2(0.0, 20.0), if dropping { accent_bright() } else { Color32::from_gray(120) });
+            p.text(zone.center() + vec2(0.0, 30.0), Align2::CENTER_CENTER, "Drop the pages or a PDF here", FontId::proportional(15.0), Color32::from_gray(230));
+        } else {
+            // the pages, small, in order; click one to read from there
+            let (tw, th, gap) = (84.0, 112.0, 12.0);
+            let cols = ((zone.width() - 24.0 + gap) / (tw + gap)).floor().max(1.0) as usize;
+            let rows = ((zone.height() - 24.0 + gap) / (th + 20.0 + gap)).floor().max(1.0) as usize;
+            for (i, path) in pages.iter().enumerate().take(cols * rows) {
+                let (c, r) = (i % cols, i / cols);
+                let cell = Rect::from_min_size(zone.min + vec2(12.0 + c as f32 * (tw + gap), 12.0 + r as f32 * (th + 20.0 + gap)), vec2(tw, th));
+                let resp = ui.interact(cell, ui.id().with(("page", i)), Sense::click());
+                match self.booklet_page(ctx, ed.ai, i) {
+                    Some(t) => {
+                        let [iw, ih] = t.size();
+                        let a = iw as f32 / ih as f32;
+                        let fit = if a > tw / th { vec2(tw, tw / a) } else { vec2(th * a, th) };
+                        let pr = Rect::from_center_size(cell.center(), fit);
+                        p.image(t.id(), pr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                    }
+                    None => {
+                        p.rect_filled(cell, 6.0, Color32::from_rgb(170, 50, 50));
+                        let pdf = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+                        p.text(cell.center(), Align2::CENTER_CENTER, if pdf { "PDF" } else { "?" }, FontId::proportional(20.0), Color32::WHITE);
+                    }
+                }
+                if resp.hovered() {
+                    p.rect_stroke(cell.expand(2.0), 6.0, Stroke::new(1.5, accent_bright()), egui::StrokeKind::Outside);
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                p.text(pos2(cell.center().x, cell.bottom() + 10.0), Align2::CENTER_CENTER, (i + 1).to_string(), FontId::proportional(11.5), DIM);
+                if resp.clicked() {
+                    self.lib.booklet = Some((ed.ai, i));
+                }
+            }
+            if pages.len() > cols * rows {
+                p.text(zone.right_bottom() - vec2(14.0, 12.0), Align2::RIGHT_BOTTOM, format!("and {} more", pages.len() - cols * rows), FontId::proportional(12.0), DIM);
+            }
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if glass_button(ui, "Add pages or a PDF...", true).clicked() {
+                if let Some(files) = rfd::FileDialog::new().set_title("Booklet pages").add_filter("Pictures and PDFs", &crate::booklet::KINDS).pick_files() {
+                    ed.msg = match self.add_booklet_pages(ed.ai, &files) {
+                        Ok(n) => format!("Added {n} page{}", if n == 1 { "" } else { "s" }),
+                        Err(e) => format!("Couldn't add it: {e}"),
+                    };
+                }
+            }
+            if !pages.is_empty() && glass_button(ui, "Read it", false).clicked() {
+                self.lib.booklet = Some((ed.ai, 0));
+            }
+            if !pages.is_empty() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let remove = egui::Button::new(egui::RichText::new("Remove booklet").size(12.5).color(Color32::from_rgb(235, 140, 130))).frame(false);
+                    if ui.add(remove).on_hover_text("Deletes Vibes' copy of the pages; your own files are not touched").clicked() {
+                        self.remove_booklet(ed.ai);
+                        ed.msg = "Booklet removed".into();
+                    }
+                });
+            }
         });
     }
 
@@ -196,6 +469,15 @@ impl App {
         self.lib_prepare_pub();
         let Some(&ai) = self.lib.order.first() else { return };
         self.open_art_editor(ctx, ai);
+        // VIBES_ART_PART=1/2/4: start on the front, spine or back
+        // (8: what is inside, 16: the booklet)
+        if let (Some(ed), Some(p)) = (self.lib.art_editor.as_mut(), std::env::var("VIBES_ART_PART").ok().and_then(|v| v.parse::<u8>().ok())) {
+            if p == 16 {
+                ed.booklet = true;
+            } else {
+                ed.part = p;
+            }
+        }
         let Ok(bytes) = std::fs::read(src) else { return };
         let Some(mut ed) = self.lib.art_editor.take() else { return };
         ed.load_bytes(ctx, &bytes);
@@ -219,22 +501,38 @@ impl App {
         };
         let c = ed.crop;
         let piece = image::imageops::crop_imm(src, c.left() as u32, c.top() as u32, c.width().max(1.0) as u32, c.height().max(1.0) as u32).to_image();
-        let (w, h) = out_size(ed.part);
+        let (w, h) = out_size(ed.part, ed.fmt);
         let out = image::imageops::resize(&piece, w, h, image::imageops::FilterType::Lanczos3);
         if let Some(d) = path.parent() {
             let _ = std::fs::create_dir_all(d);
         }
-        match out.save(&path) {
+        match crate::data::save_png_safely(&out, &path) {
             Ok(()) => {
                 *self.cfg.case_art.entry(ed.key.clone()).or_default() |= ed.part;
                 self.lib.art_tex.remove(&(ed.key.clone(), ed.part));
-                ed.msg = format!("{} saved", PARTS.iter().find(|p| p.0 == ed.part).map(|p| p.1).unwrap_or(""));
+                ed.msg = format!("{} saved", part_label(ed.part, ed.fmt));
                 if ed.part == ART_BACK {
                     self.start_ocr(&ed.key);
-                    ed.msg += ". Reading the song titles on it...";
+                    ed.msg += ". Now reading the song titles on it.";
+                    ed.marking = true;
                 }
             }
             Err(e) => ed.msg = format!("Couldn't save: {e}"),
+        }
+    }
+
+    /// Turns the saved picture of this part upside down, in place.
+    fn flip_art(&mut self, ed: &mut ArtEditor) {
+        let Some(path) = art_path(&ed.key, ed.part) else { return };
+        match image::open(&path) {
+            Ok(img) => match crate::data::save_png_safely(&image::imageops::rotate180(&img.to_rgba8()), &path) {
+                Ok(()) => {
+                    self.lib.art_tex.remove(&(ed.key.clone(), ed.part));
+                    ed.msg = format!("{} turned upside down", part_label(ed.part, ed.fmt));
+                }
+                Err(e) => ed.msg = format!("Couldn't save: {e}"),
+            },
+            Err(e) => ed.msg = format!("Couldn't read the picture: {e}"),
         }
     }
 
@@ -277,19 +575,36 @@ impl App {
         self.lib.ocr = None;
         let Some(ai) = self.albums.iter().position(|a| a.key == key) else { return };
         let titles: Vec<String> = self.albums[ai].tracks.iter().map(|&t| self.tracks[t].title.clone()).collect();
+        let mut none = false;
         let msg = match res {
             Ok(lines) => {
-                let spots = crate::ocr::match_titles(&titles, &lines);
-                let n = spots.len();
+                // boxes drawn by hand stay; the reading fills in the other songs
+                let mut spots: Vec<crate::ocr::Spot> = self.cfg.case_spots.get(&key).map(|v| v.iter().filter(|s| s.manual).cloned().collect()).unwrap_or_default();
+                let left: Vec<String> = titles.iter().filter(|t| !spots.iter().any(|s| s.title == **t)).cloned().collect();
+                let found = crate::ocr::match_titles(&left, &lines);
+                let (n, hand) = (found.len(), spots.len());
+                spots.extend(found);
                 self.cfg.case_spots.insert(key.clone(), spots);
-                if n == 0 {
-                    format!("Read {} lines of text, but none matched a song title", lines.len())
+                none = n + hand == 0;
+                if none {
+                    format!("Read {} lines of text, but none was a song title. Mark the songs by hand.", lines.len())
+                } else if hand > 0 {
+                    format!("Found {n} more songs on the back; {hand} are marked by hand")
                 } else {
                     format!("Found {n} of {} songs on the back: click them on the case", titles.len())
                 }
             }
-            Err(e) => format!("Couldn't read the text: {e}"),
+            Err(e) => {
+                none = self.cfg.case_spots.get(&key).is_none_or(|v| v.is_empty());
+                format!("Couldn't read the text: {e}")
+            }
         };
+        // nothing to click on: go straight to marking them by hand
+        if none {
+            if let Some(ed) = self.lib.art_editor.as_mut().filter(|e| e.key == key && e.part == ART_BACK) {
+                ed.marking = true;
+            }
+        }
         if std::env::var("VIBES_SHOT").is_ok() {
             eprintln!("text on the back: {msg}");
         }
@@ -301,125 +616,513 @@ impl App {
         if ed.ai >= self.albums.len() || self.albums[ed.ai].key != ed.key {
             return; // the library changed under us
         }
-        let mut open = true;
-        let mut save = false;
-        let mut reset = false;
-        let has = self.has_art(ed.ai, ed.part);
-        egui::Window::new(format!("Case artwork: {}", ed.title))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(600.0)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    for (p, label) in PARTS {
-                        let set = self.cfg.case_art.get(&ed.key).is_some_and(|m| m & p != 0);
-                        let text = if set { format!("{label} (saved)") } else { label.to_string() };
-                        if glass_button(ui, &text, ed.part == p).clicked() && ed.part != p {
-                            ed.part = p;
-                            ed.reset_crop();
-                            ed.msg.clear();
-                        }
-                    }
-                });
-                ui.label(egui::RichText::new(hint(ed.part)).color(DIM));
-                if ed.part == ART_BACK && has {
-                    ui.add_space(4.0);
-                    let mut plain = self.cfg.case_back_plain.contains(&ed.key);
-                    ui.horizontal(|ui| {
-                        ui.label("The opened case shows");
-                        if glass_button(ui, "Song list over picture", !plain).clicked() {
-                            plain = false;
-                        }
-                        if glass_button(ui, "Just the picture", plain).on_hover_text("Click the songs printed on it to play them").clicked() {
-                            plain = true;
-                        }
-                    });
-                    self.cfg.case_back_plain.retain(|k| *k != ed.key);
-                    if plain {
-                        self.cfg.case_back_plain.push(ed.key.clone());
-                    }
-                    ui.horizontal(|ui| {
-                        let busy = self.lib.ocr.as_ref().is_some_and(|(k, _)| *k == ed.key);
-                        let found = self.cfg.case_spots.get(&ed.key).map(|v| v.len()).unwrap_or(0);
-                        let text = if busy {
-                            "Reading the song titles...".to_string()
-                        } else if let Some((_, m)) = self.lib.ocr_msg.as_ref().filter(|(k, _)| *k == ed.key) {
-                            m.clone()
-                        } else {
-                            format!("{found} songs found on the picture")
-                        };
-                        ui.label(egui::RichText::new(text).color(accent_bright()));
-                        if !busy && ui.small_button("Read again").clicked() {
-                            self.start_ocr(&ed.key);
-                        }
-                    });
-                }
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Choose image...").clicked() {
-                        if let Some(p) = rfd::FileDialog::new().add_filter("Images", &["jpg", "jpeg", "png", "webp", "bmp", "gif"]).pick_file() {
-                            match std::fs::read(&p) {
-                                Ok(b) => ed.load_bytes(ctx, &b),
-                                Err(e) => ed.msg = e.to_string(),
-                            }
-                        }
-                    }
-                    if ui.button("Paste image").clicked() {
-                        match arboard::Clipboard::new().and_then(|mut c| c.get_image()) {
-                            Ok(img) => match RgbaImage::from_raw(img.width as u32, img.height as u32, img.bytes.into_owned()) {
-                                Some(i) => ed.set_source(ctx, i),
-                                None => ed.msg = "Couldn't read the clipboard image".into(),
-                            },
-                            Err(_) => ed.msg = "No image on the clipboard".into(),
-                        }
-                    }
-                    if ed.src.is_some() && ui.button("Rotate 90°").clicked() {
-                        if let Some(s) = ed.src.take() {
-                            ed.set_source(ctx, image::imageops::rotate90(&s));
-                        }
-                    }
-                    if has && ui.button("Use default").on_hover_text("Remove the saved picture for this part").clicked() {
-                        reset = true;
-                    }
-                });
-                ui.add_space(6.0);
-                if ed.src.is_some() {
-                    self.cropper(ui, &mut ed);
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        let label = format!("Use as {}", part_name(ed.part));
-                        if glass_button(ui, &label, true).clicked() {
-                            save = true;
-                        }
-                        ui.label(egui::RichText::new("Drag the box to move it, a corner to resize, or scroll over it").small().color(DIM));
-                    });
-                } else {
-                    let (r, _) = ui.allocate_exact_size(vec2(560.0, 220.0), Sense::hover());
-                    ui.painter().rect_stroke(r, 10.0, Stroke::new(1.0, Color32::from_white_alpha(50)), egui::StrokeKind::Inside);
-                    ui.painter().text(r.center() - vec2(0.0, 10.0), Align2::CENTER_CENTER, "Choose, paste or drop a picture", FontId::proportional(15.0), Color32::from_gray(220));
-                    ui.painter().text(r.center() + vec2(0.0, 14.0), Align2::CENTER_CENTER, "A scan with the back and spines together works: cut each part from it", FontId::proportional(12.0), DIM);
-                }
-                if !ed.msg.is_empty() {
-                    ui.label(egui::RichText::new(&ed.msg).color(accent_bright()));
+        let mut close = false;
+        let frame = egui::Frame::new()
+            .fill(Color32::from_rgba_unmultiplied(24, 24, 33, 248))
+            .stroke(Stroke::new(1.0, Color32::from_white_alpha(EDGE)))
+            .corner_radius(egui::CornerRadius::same(18))
+            .inner_margin(egui::Margin::same(18))
+            .shadow(egui::epaint::Shadow { offset: [0, 12], blur: 40, spread: 0, color: Color32::from_black_alpha(150) });
+        let modal = egui::Modal::new(egui::Id::new("case_art_editor")).frame(frame).backdrop_color(Color32::from_black_alpha(120)).show(ctx, |ui| {
+            ui.set_width(600.0);
+            // the same height on every tab, so the tabs stay put
+            let body_h = (ctx.content_rect().height() - 80.0).min(600.0);
+            ui.set_min_height(body_h);
+            // measured from a fixed line, never from the room left: the window grows to fit,
+            // and taking all the room left would make it grow again every frame
+            ed.bottom = ui.cursor().top() + body_h - if ed.msg.is_empty() { 0.0 } else { 44.0 };
+            close = self.art_header(ui, &ed);
+            ui.add_space(12.0);
+
+            // what the album comes on: the case, and what is inside it, follow
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Comes on").size(13.0).color(Color32::from_gray(205)));
+                let items: Vec<(&str, bool, bool)> = crate::media::FORMATS.iter().map(|f| (*f, false, true)).collect();
+                if let Some(k) = segmented(ui, "art_format", &items, ed.fmt as usize) {
+                    self.set_format(ed.ai, k as u8);
+                    ed.fmt = k as u8;
+                    ed.msg.clear();
+                    ed.reset_crop();
                 }
             });
-        if save {
-            self.save_art(&mut ed);
-        }
-        if reset {
-            self.reset_art(&mut ed);
-        }
-        if open && !ctx.input(|i| i.key_pressed(Key::Escape)) {
+            ui.add_space(8.0);
+
+            // Front, Spine, Back, the songs on the back, what is inside, and the booklet
+            let saved = |p: u8| self.cfg.case_art.get(&ed.key).is_some_and(|m| m & p != 0);
+            let back = saved(ART_BACK);
+            let marked = self.cfg.case_spots.get(&ed.key).is_some_and(|v| !v.is_empty());
+            let has_booklet = self.cfg.booklets.get(&ed.key).is_some_and(|v| !v.is_empty());
+            let tabs = [
+                ("Front", saved(ART_FRONT), true),
+                ("Spine", saved(ART_SPINE), true),
+                ("Back", back, true),
+                ("Songs", marked, back),
+                (part_label(ART_MEDIA, ed.fmt), saved(ART_MEDIA), true),
+                ("Booklet", has_booklet, true),
+            ];
+            let sel = if ed.booklet {
+                5
+            } else if ed.marking {
+                3
+            } else {
+                match ed.part {
+                    ART_SPINE => 1,
+                    ART_BACK => 2,
+                    ART_MEDIA => 4,
+                    _ => 0,
+                }
+            };
+            if let Some(i) = segmented(ui, "art_tabs", &tabs, sel) {
+                ed.msg.clear();
+                ed.mark_from = None;
+                ed.booklet = i == 5;
+                ed.marking = i == 3;
+                ed.part = [ART_FRONT, ART_SPINE, ART_BACK, ART_BACK, ART_MEDIA, ed.part][i];
+                if i != 3 && i != 5 {
+                    ed.reset_crop();
+                }
+            }
+            ui.add_space(6.0);
+            if ed.booklet {
+                self.booklet_tab(ui, ctx, &mut ed);
+            } else if ed.marking && back {
+                self.songs_tab(ui, ctx, &mut ed);
+            } else {
+                ed.marking = false;
+                ui.label(egui::RichText::new(hint(ed.part, ed.fmt)).size(12.5).color(DIM));
+                ui.add_space(8.0);
+                self.picture_tab(ui, ctx, &mut ed);
+            }
+            if !ed.msg.is_empty() {
+                ui.add_space(10.0);
+                egui::Frame::new()
+                    .fill(accent().gamma_multiply(0.22))
+                    .stroke(Stroke::new(1.0, accent_bright().gamma_multiply(0.5)))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(12, 7))
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new(&ed.msg).color(Color32::WHITE));
+                    });
+            }
+        });
+        if !close && !modal.should_close() {
             self.lib.art_editor = Some(ed);
         }
     }
 
+    /// The cover, the album, and a close button. True when closed.
+    fn art_header(&mut self, ui: &mut Ui, ed: &ArtEditor) -> bool {
+        let mut close = false;
+        let (tex, solid) = self.cover_of(ed.ai);
+        let artist = self.albums[ed.ai].artist.clone();
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
+            match solid {
+                Some(c) => {
+                    ui.painter().rect_filled(r, 8.0, c);
+                }
+                None => {
+                    egui::Image::new((tex, r.size())).corner_radius(8).paint_at(ui, r);
+                }
+            }
+            ui.painter().rect_stroke(r, 8.0, Stroke::new(1.0, Color32::from_white_alpha(40)), egui::StrokeKind::Inside);
+            ui.add_space(4.0);
+            ui.vertical(|ui| {
+                ui.add_space(2.0);
+                ui.label(egui::RichText::new("Case art").size(18.0).strong().color(Color32::WHITE));
+                let sub = if artist.is_empty() { ed.title.clone() } else { format!("{}  ·  {artist}", ed.title) };
+                ui.add(egui::Label::new(egui::RichText::new(sub).size(13.0).color(DIM)).truncate());
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                if icon_button(ui, Icon::Close, false, false).on_hover_text("Close (Esc)").clicked() {
+                    close = true;
+                }
+            });
+        });
+        close
+    }
+
+    fn pick_image(&mut self, ctx: &egui::Context, ed: &mut ArtEditor) {
+        if let Some(p) = rfd::FileDialog::new().set_title("Choose a picture").add_filter("Images", &["jpg", "jpeg", "png", "webp", "bmp", "gif"]).pick_file() {
+            match std::fs::read(&p) {
+                Ok(b) => ed.load_bytes(ctx, &b),
+                Err(e) => ed.msg = e.to_string(),
+            }
+        }
+    }
+
+    fn paste_image(&mut self, ctx: &egui::Context, ed: &mut ArtEditor) {
+        match arboard::Clipboard::new().and_then(|mut c| c.get_image()) {
+            Ok(img) => match RgbaImage::from_raw(img.width as u32, img.height as u32, img.bytes.into_owned()) {
+                Some(i) => ed.set_source(ctx, i),
+                None => ed.msg = "Couldn't read the picture on the clipboard".into(),
+            },
+            Err(_) => ed.msg = "There's no picture on the clipboard".into(),
+        }
+    }
+
+    /// Front, spine or back: a place to bring a picture in, then the box to cut the part from it.
+    fn picture_tab(&mut self, ui: &mut Ui, ctx: &egui::Context, ed: &mut ArtEditor) {
+        let has = self.has_art(ed.ai, ed.part);
+        if ed.src.is_some() {
+            ui.vertical_centered(|ui| self.cropper(ui, ed));
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("Drag the box to move it, a corner to resize it, or scroll over it to zoom.").size(12.0).color(DIM));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if glass_button(ui, "Another picture...", false).clicked() {
+                    self.pick_image(ctx, ed);
+                }
+                if glass_button(ui, "Rotate", false).on_hover_text("A quarter turn clockwise").clicked() {
+                    if let Some(s) = ed.src.take() {
+                        ed.set_source(ctx, image::imageops::rotate90(&s));
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if glass_button(ui, &format!("Use as {}", part_label(ed.part, ed.fmt).to_lowercase()), true).clicked() {
+                        self.save_art(ed);
+                    }
+                    if glass_button(ui, "Cancel", false).clicked() {
+                        ed.src = None;
+                        ed.src_tex = None;
+                    }
+                });
+            });
+            return;
+        }
+
+        // nothing to cut from yet: a place to drop one, showing what is saved now
+        let saved = self.case_art(ctx, ed.ai, ed.part);
+        // a back or spine with no picture can be made up by Vibes instead
+        let slot = match ed.part {
+            ART_BACK => Some(0),
+            ART_SPINE => Some(1),
+            _ => None,
+        };
+        let can_make = saved.is_none() && slot.is_some();
+        let style = slot.filter(|_| can_make).map_or(0, |i| self.cfg.case_gen.get(&ed.key).map_or(0, |g| g[i]));
+        let made = style > 0;
+        let w = ui.available_width();
+        let styles_h = if can_make { 46.0 } else { 0.0 };
+        let (zone, _) = ui.allocate_exact_size(vec2(w, (ed.bottom - ui.cursor().top() - 34.0 - styles_h).max(240.0)), Sense::hover());
+        let dropping = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let p = ui.painter().clone();
+        p.rect_filled(zone, 14.0, Color32::from_white_alpha(if dropping { 18 } else { 6 }));
+        let edge = if dropping { accent_bright() } else { Color32::from_white_alpha(34) };
+        dashed_round_rect(&p, zone.shrink(0.5), 14.0, Stroke::new(1.2, edge));
+
+        // what is shown, the line and the buttons, as one block in the middle
+        let (pre_h, cap) = match saved {
+            Some(_) if ed.part == ART_SPINE => (30.0, 22.0),
+            Some(_) => (170.0, 22.0),
+            None if made && ed.part == ART_SPINE => (30.0, 22.0),
+            None if made => (170.0, 22.0),
+            None if ed.part == ART_MEDIA => (170.0, 22.0),
+            None => (56.0, 0.0),
+        };
+        let top = zone.center().y - (pre_h + cap + 80.0) / 2.0;
+        let shown = Rect::from_min_size(pos2(zone.center().x - 100.0, top), vec2(200.0, pre_h));
+        match saved {
+            Some(t) => {
+                let (ow, oh) = out_size(ed.part, ed.fmt);
+                if ed.part == ART_SPINE {
+                    // the strip laid on its side (a quarter turn clockwise), so it can be read
+                    let r = Rect::from_center_size(shown.center(), vec2(320.0, (320.0 * ow as f32 / oh as f32).max(14.0)));
+                    let mut mesh = egui::Mesh::with_texture(t);
+                    let c = Color32::WHITE;
+                    for (pos, uv) in [(r.left_top(), pos2(0.0, 1.0)), (r.right_top(), pos2(0.0, 0.0)), (r.right_bottom(), pos2(1.0, 0.0)), (r.left_bottom(), pos2(1.0, 1.0))] {
+                        mesh.vertices.push(egui::epaint::Vertex { pos, uv, color: c });
+                    }
+                    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+                    p.rect_filled(r.expand(2.0).translate(vec2(0.0, 3.0)), 3.0, Color32::from_black_alpha(90));
+                    p.add(Shape::mesh(mesh));
+                } else {
+                    let a = ow as f32 / oh as f32;
+                    let r = Rect::from_center_size(shown.center(), vec2(shown.height() * a, shown.height()));
+                    p.rect_filled(r.translate(vec2(0.0, 4.0)).expand(2.0), 6.0, Color32::from_black_alpha(90));
+                    egui::Image::new((t, r.size())).corner_radius(4).paint_at(ui, r);
+                }
+                p.text(pos2(zone.center().x, shown.bottom() + 13.0), Align2::CENTER_CENTER, "This is the picture in use", FontId::proportional(12.0), DIM);
+            }
+            None if made => {
+                let (ow, oh) = out_size(ed.part, ed.fmt);
+                let a = &self.albums[ed.ai];
+                if ed.part == ART_SPINE {
+                    let r = Rect::from_center_size(shown.center(), vec2(320.0, (320.0 * ow as f32 / oh as f32).max(14.0)));
+                    p.rect_filled(r.expand(2.0).translate(vec2(0.0, 3.0)), 3.0, Color32::from_black_alpha(90));
+                    if let Some(sl) = crate::gen_art::spine_look(style, self.album_tint(ed.ai)) {
+                        crate::gen_art::paint_spine(&p, r, true, &sl, &format!("{}  ·  {}", a.artist, a.name), 1.0);
+                    }
+                } else {
+                    let r = Rect::from_center_size(shown.center(), vec2(shown.height() * ow as f32 / oh as f32, shown.height()));
+                    p.rect_filled(r.translate(vec2(0.0, 4.0)).expand(2.0), 6.0, Color32::from_black_alpha(90));
+                    let info = self.back_info(ed.ai);
+                    crate::gen_art::paint_back_ground(&p, r, style, info.tint, info.cover);
+                    crate::gen_art::paint_back(&p, r, style, &info, 1.0, 0.0);
+                }
+                p.text(pos2(zone.center().x, shown.bottom() + 13.0), Align2::CENTER_CENTER, "Made up by Vibes from the album's details", FontId::proportional(12.0), DIM);
+            }
+            None if ed.part == ART_MEDIA => {
+                // what Vibes draws when there is no picture of it
+                let info = self.media_info(ctx, ed.ai, 0, 0, 1);
+                let c = shown.center();
+                match ed.fmt {
+                    TAPE => crate::media::paint_tape(&p, Rect::from_center_size(c, vec2(shown.height() * crate::media::TAPE_ASPECT, shown.height())), &info, 0.7, 0.0, 1.0),
+                    VINYL => crate::media::paint_record(&p, c, shown.height() / 2.0, &info, &[0.3, 0.55, 0.8], 0.0, 1.0),
+                    _ => crate::media::paint_disc(&p, c, shown.height() / 2.0, &info, 0.0, 1.0),
+                }
+                p.text(pos2(zone.center().x, shown.bottom() + 13.0), Align2::CENTER_CENTER, "Made up by Vibes from the album's details", FontId::proportional(12.0), DIM);
+            }
+            None => picture_glyph(&p, shown.center(), if dropping { accent_bright() } else { Color32::from_gray(120) }),
+        }
+        let line = if saved.is_some() {
+            "Drop a new picture here to replace it"
+        } else if made {
+            "Or drop a picture here to use instead"
+        } else {
+            "Drop a picture here"
+        };
+        p.text(pos2(zone.center().x, shown.bottom() + cap + 28.0), Align2::CENTER_CENTER, line, FontId::proportional(15.0), Color32::from_gray(230));
+
+        // the buttons, centred under it
+        let labels = ["Choose image...", "Paste image"];
+        let widths: f32 = labels.iter().map(|l| p.layout_no_wrap(l.to_string(), FontId::proportional(14.0), Color32::WHITE).size().x + 22.0).sum::<f32>() + 8.0;
+        let row = Rect::from_min_size(pos2(zone.center().x - widths / 2.0, shown.bottom() + cap + 52.0), vec2(widths + 2.0, 28.0));
+        let mut c = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        c.spacing_mut().item_spacing.x = 8.0;
+        if glass_button(&mut c, labels[0], true).clicked() {
+            self.pick_image(ctx, ed);
+        }
+        if glass_button(&mut c, labels[1], false).clicked() {
+            self.paste_image(ctx, ed);
+        }
+
+        // or one made up by Vibes, for an album with no picture of it
+        if let (true, Some(i)) = (can_make, slot) {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.set_min_height(38.0);
+                let what = if ed.part == ART_BACK { "No picture? Vibes can print one, songs clickable" } else { "No picture? Vibes can print one" };
+                ui.label(egui::RichText::new(what).size(12.5).color(Color32::from_gray(205)));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let names = if i == 0 { crate::gen_art::BACKS } else { crate::gen_art::SPINES };
+                    let items: Vec<(&str, bool, bool)> = names.iter().map(|n| (*n, false, true)).collect();
+                    if let Some(k) = segmented(ui, if i == 0 { "gen_back" } else { "gen_spine" }, &items, style as usize) {
+                        let g = self.cfg.case_gen.entry(ed.key.clone()).or_insert([0, 0]);
+                        g[i] = k as u8;
+                        if *g == [0, 0] {
+                            self.cfg.case_gen.remove(&ed.key);
+                        }
+                    }
+                });
+            });
+        }
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let tip = match (ed.part, ed.fmt) {
+                (ART_MEDIA, _) => "A photo or scan works: Vibes keeps the round part, or the label.",
+                (_, TAPE) => "A scan of the whole J-card works: cut the front, spine and inside from it.",
+                (_, VINYL) => "A photo of the sleeve works: put the box around it.",
+                _ => "A scan of a whole tray card works: cut the back and both spines from it.",
+            };
+            ui.label(egui::RichText::new(tip).size(12.0).color(DIM));
+            if has {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let remove = egui::Button::new(egui::RichText::new("Remove").size(12.5).color(Color32::from_rgb(235, 140, 130))).frame(false);
+                    if ui.add(remove).on_hover_text("Go back to the plain look for this part").clicked() {
+                        self.reset_art(ed);
+                    }
+                    if ed.part == ART_SPINE {
+                        ui.add_space(10.0);
+                        let flip = egui::Button::new(egui::RichText::new("Turn upside down").size(12.5).color(accent_bright())).frame(false);
+                        if ui.add(flip).on_hover_text("For a spine that reads the wrong way on the case").clicked() {
+                            self.flip_art(ed);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    /// The songs on the saved back: how the opened case shows them, and where each one is printed.
+    fn songs_tab(&mut self, ui: &mut Ui, ctx: &egui::Context, ed: &mut ArtEditor) {
+        let total = self.albums[ed.ai].tracks.len();
+        let found = self.cfg.case_spots.get(&ed.key).map(|v| v.len()).unwrap_or(0);
+        let busy = self.lib.ocr.as_ref().is_some_and(|(k, _)| *k == ed.key);
+        let mut list = self.cfg.case_back_list.contains(&ed.key);
+        ui.add_space(4.0);
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.set_min_height(34.0);
+                ui.label(egui::RichText::new("The opened case shows").color(Color32::from_gray(225)));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(i) = segmented(ui, "back_shows", &[("The picture", false, true), ("A song list", false, true)], list as usize) {
+                        list = i == 1;
+                    }
+                });
+            });
+            if !list {
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.set_min_height(28.0);
+                    ui.label(egui::RichText::new(format!("{found} of {total}")).size(15.0).strong().color(Color32::WHITE));
+                    ui.label(egui::RichText::new("songs can be clicked on the picture").color(Color32::from_gray(200)));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if busy {
+                            ui.spinner();
+                            ui.label(egui::RichText::new("Reading...").color(DIM));
+                        } else if glass_button(ui, "Read the text again", false).on_hover_text("Find the song titles printed on the picture. Boxes drawn by hand stay.").clicked() {
+                            self.start_ocr(&ed.key);
+                        }
+                    });
+                });
+                let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 4.0), Sense::hover());
+                ui.painter().rect_filled(bar, 2.0, Color32::from_white_alpha(25));
+                let f = found as f32 / total.max(1) as f32;
+                ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * f, bar.height())), 2.0, accent_bright());
+                if let Some((_, m)) = self.lib.ocr_msg.as_ref().filter(|(k, _)| *k == ed.key) {
+                    ui.add_space(2.0);
+                    ui.label(egui::RichText::new(m).size(12.0).color(DIM));
+                }
+            }
+        });
+        self.cfg.case_back_list.retain(|k| *k != ed.key);
+        if list {
+            self.cfg.case_back_list.push(ed.key.clone());
+            ui.add_space(10.0);
+            ui.label(egui::RichText::new("The song list is drawn over the picture. Choose \u{201c}The picture\u{201d} to click the songs where they are printed instead.").color(DIM));
+            return;
+        }
+        ui.add_space(12.0);
+        self.song_marker(ui, ctx, ed);
+    }
+
+    /// The saved back picture with a box for each song: pick a song, then drag where it is printed.
+    fn song_marker(&mut self, ui: &mut Ui, ctx: &egui::Context, ed: &mut ArtEditor) {
+        let Some(tex) = self.case_art(ctx, ed.ai, ART_BACK) else { return };
+        let titles: Vec<String> = self.albums[ed.ai].tracks.iter().map(|&t| self.tracks[t].title.clone()).collect();
+        if titles.is_empty() {
+            return;
+        }
+        ed.mark_song = ed.mark_song.min(titles.len() - 1);
+        let mut spots = self.cfg.case_spots.get(&ed.key).cloned().unwrap_or_default();
+        let mut changed = false;
+        let (ow, oh) = out_size(ART_BACK, ed.fmt);
+        let a = ow as f32 / oh as f32;
+        let pic_w = ui.available_width() - 222.0;
+        let pic = vec2(pic_w, pic_w / a);
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(210.0);
+                ui.label(egui::RichText::new("Pick a song, then drag a box around it on the picture").size(12.0).color(DIM));
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical().id_salt("mark_songs").max_height(pic.y - 70.0).show(ui, |ui| {
+                    for (i, t) in titles.iter().enumerate() {
+                        let has = spots.iter().any(|s| s.title == *t);
+                        let (row, resp) = ui.allocate_exact_size(vec2(200.0, 28.0), Sense::click());
+                        let cur = i == ed.mark_song;
+                        let p = ui.painter();
+                        if cur {
+                            p.rect_filled(row, 8.0, accent().gamma_multiply(0.55));
+                        } else if resp.hovered() {
+                            p.rect_filled(row, 8.0, Color32::from_white_alpha(14));
+                        }
+                        // a numbered dot, filled once the song has its box
+                        let c = pos2(row.left() + 15.0, row.center().y);
+                        if has {
+                            p.circle_filled(c, 9.0, if cur { Color32::WHITE } else { accent_bright() });
+                        } else {
+                            p.circle_stroke(c, 8.5, Stroke::new(1.2, Color32::from_gray(if cur { 235 } else { 120 })));
+                        }
+                        let num_col = if has { Color32::from_gray(20) } else { Color32::from_gray(200) };
+                        p.text(c, Align2::CENTER_CENTER, (i + 1).to_string(), FontId::proportional(10.5), num_col);
+                        let col = if cur { Color32::WHITE } else { Color32::from_gray(if has { 225 } else { 175 }) };
+                        elided(p, pos2(row.left() + 32.0, row.center().y), t, 13.5, col, row.width() - 40.0);
+                        if resp.clicked() {
+                            ed.mark_song = i;
+                        }
+                        if resp.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let mine = spots.iter().any(|s| s.title == titles[ed.mark_song]);
+                    if ui.add_enabled_ui(mine, |ui| glass_button(ui, "Clear box", false)).inner.clicked() {
+                        spots.retain(|s| s.title != titles[ed.mark_song]);
+                        changed = true;
+                    }
+                    if ui.add_enabled_ui(!spots.is_empty(), |ui| glass_button(ui, "Clear all", false)).inner.clicked() {
+                        spots.clear();
+                        changed = true;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            // the picture
+            let (rect, resp) = ui.allocate_exact_size(pic, Sense::drag());
+            let p = ui.painter_at(rect.expand(30.0));
+            p.rect_filled(rect.translate(vec2(0.0, 4.0)).expand(1.0), 8.0, Color32::from_black_alpha(90));
+            egui::Image::new((tex, rect.size())).corner_radius(6).paint_at(ui, rect);
+            let frac = |pp: Pos2| {
+                let f = (pp - rect.min) / rect.size();
+                pos2(f.x.clamp(0.0, 1.0), f.y.clamp(0.0, 1.0))
+            };
+            let on_screen = |f: [f32; 4]| Rect::from_min_size(rect.min + vec2(f[0], f[1]) * rect.size(), vec2(f[2], f[3]) * rect.size());
+            for s in &spots {
+                let Some(n) = titles.iter().position(|t| *t == s.title) else { continue };
+                let sr = on_screen(s.rect).expand2(vec2(3.0, 2.0));
+                let cur = n == ed.mark_song;
+                let col = if cur { accent_bright() } else { Color32::from_white_alpha(150) };
+                p.rect_filled(sr, 4.0, if cur { accent().gamma_multiply(0.3) } else { Color32::from_black_alpha(40) });
+                p.rect_stroke(sr, 4.0, Stroke::new(if cur { 2.0 } else { 1.0 }, col), egui::StrokeKind::Outside);
+                // the song number, just left of its box
+                let c = pos2(sr.left() - 11.0, sr.center().y);
+                p.circle_filled(c, 8.0, col);
+                p.text(c, Align2::CENTER_CENTER, (n + 1).to_string(), FontId::proportional(10.0), Color32::from_gray(20));
+            }
+            if resp.drag_started() {
+                ed.mark_from = resp.interact_pointer_pos().map(frac);
+            }
+            let to = resp.interact_pointer_pos().map(frac);
+            if let (Some(a), Some(b)) = (ed.mark_from, to) {
+                let box_now = Rect::from_two_pos(a, b);
+                p.rect_stroke(on_screen([box_now.min.x, box_now.min.y, box_now.width(), box_now.height()]), 4.0, Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Outside);
+                if resp.drag_stopped() {
+                    if box_now.width() > 0.01 && box_now.height() > 0.005 {
+                        let title = titles[ed.mark_song].clone();
+                        spots.retain(|s| s.title != title);
+                        spots.push(crate::ocr::Spot { title, rect: [box_now.min.x, box_now.min.y, box_now.width(), box_now.height()], manual: true });
+                        changed = true;
+                        // on to the next song that has no box yet
+                        let n = titles.len();
+                        if let Some(next) = (1..n).map(|k| (ed.mark_song + k) % n).find(|&i| !spots.iter().any(|s| s.title == titles[i])) {
+                            ed.mark_song = next;
+                        }
+                    }
+                    ed.mark_from = None;
+                }
+            } else if resp.drag_stopped() {
+                ed.mark_from = None;
+            }
+            if resp.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+            }
+        });
+        if changed {
+            self.cfg.case_spots.insert(ed.key.clone(), spots);
+        }
+    }
     /// The source picture with the selection box over it.
     fn cropper(&mut self, ui: &mut Ui, ed: &mut ArtEditor) {
         let (Some(src), Some(tex)) = (&ed.src, &ed.src_tex) else { return };
         let (iw, ih) = (src.width() as f32, src.height() as f32);
-        let k = (560.0 / iw).min(380.0 / ih);
+        let k = (ui.available_width() / iw).min((ed.bottom - ui.cursor().top() - 80.0).max(300.0) / ih);
         let (rect, resp) = ui.allocate_exact_size(vec2(iw * k, ih * k), Sense::click_and_drag());
         let to_screen = |p: Pos2| rect.min + p.to_vec2() * k;
         let to_src = |p: Pos2| ((p - rect.min) / k).to_pos2();
@@ -446,7 +1149,7 @@ impl App {
                 match g {
                     Grab::Move(off) => ed.crop = Rect::from_min_size(sp - *off, ed.crop.size()),
                     Grab::Corner(anchor) => {
-                        let a = aspect(ed.part);
+                        let a = aspect(ed.part, ed.fmt);
                         let d = sp - *anchor;
                         let w = d.x.abs().max(d.y.abs() * a).max(4.0);
                         let size = vec2(w, w / a);
