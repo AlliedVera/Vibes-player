@@ -91,6 +91,8 @@ struct Config {
     volume: f32,
     on_top: bool,
     show_list: bool,
+    /// the player shows every cover in a grid instead of the cover flow
+    mosaic: bool,
     repeat: u8, // 0 off, 1 all, 2 one
     last_album: String,
     view: u8,      // 0 coverflow, 1 big art, 2 mini, 3 library
@@ -109,6 +111,8 @@ struct Config {
     lib_desc: bool,
     /// shelf and spines: each letter (or decade) starts a new row
     lib_rows: bool,
+    /// how close the library shelves are looked at: 1 is the size that fits the window
+    lib_zoom: f32,
     /// which albums the library shows: 0 all, or only those on 1 CD, 2 cassette, 3 vinyl
     lib_format: u8,
     /// all formats shown together as they come, records in bins behind the CDs (otherwise
@@ -136,6 +140,10 @@ struct Config {
     booklets: HashMap<String, Vec<String>>,
     /// song file -> how many times it was played (half of it heard)
     plays: HashMap<String, u32>,
+    /// album key -> when any of it was last heard (seconds since 1970): its dust
+    heard: HashMap<String, u64>,
+    /// when Vibes started keeping heard: albums played before then count from it
+    dust_since: u64,
     /// seconds of music heard in all
     played_secs: f64,
     /// when the first play was counted (seconds since 1970), 0 before that
@@ -179,7 +187,7 @@ impl Default for Config {
                 folders.push(Source { path: m, enabled: true });
             }
         }
-        Self { folders, volume: 0.8, on_top: false, show_list: true, repeat: 0, last_album: String::new(), view: 0, last_full: 0, normal_size: [345.0, 525.0], mini_size: [250.0, 250.0], balance: false, balance_target: None, eq_on: true, lib_mode: 0, lib_sort: 0, lib_desc: false, lib_rows: false, lib_format: 0, lib_mix: false, tray: false, lib_size: [1180.0, 780.0], setlist_open: false, playlists: vec![], playlist: 0, case_art: HashMap::new(), case_spots: HashMap::new(), case_back_list: vec![], case_gen: HashMap::new(), case_format: HashMap::new(), booklets: HashMap::new(), plays: HashMap::new(), played_secs: 0.0, listen_since: 0, stats_top: 5, stats_kind: 0, meta_auto: 1, meta_checked: HashMap::new(), meta_found: HashMap::new(), mb_release: HashMap::new(), update_check: true, update_last: 0, eq_default: [0.0; 12], eq_tracks: HashMap::new(), eq_albums: HashMap::new(), eq2_default: eq::Curve::default(), eq2_tracks: HashMap::new(), eq2_albums: HashMap::new(), tidy_folder: tidy::DEFAULT_FOLDER.into(), tidy_file: tidy::DEFAULT_FILE.into() }
+        Self { folders, volume: 0.8, on_top: false, show_list: true, mosaic: false, repeat: 0, last_album: String::new(), view: 0, last_full: 0, normal_size: [345.0, 525.0], mini_size: [250.0, 250.0], balance: false, balance_target: None, eq_on: true, lib_mode: 0, lib_sort: 0, lib_desc: false, lib_rows: false, lib_zoom: 1.0, lib_format: 0, lib_mix: false, tray: false, lib_size: [1180.0, 780.0], setlist_open: false, playlists: vec![], playlist: 0, case_art: HashMap::new(), case_spots: HashMap::new(), case_back_list: vec![], case_gen: HashMap::new(), case_format: HashMap::new(), booklets: HashMap::new(), plays: HashMap::new(), played_secs: 0.0, listen_since: 0, stats_top: 5, stats_kind: 0, meta_auto: 1, meta_checked: HashMap::new(), meta_found: HashMap::new(), mb_release: HashMap::new(), update_check: true, update_last: 0, eq_default: [0.0; 12], eq_tracks: HashMap::new(), eq_albums: HashMap::new(), eq2_default: eq::Curve::default(), eq2_tracks: HashMap::new(), eq2_albums: HashMap::new(), tidy_folder: tidy::DEFAULT_FOLDER.into(), tidy_file: tidy::DEFAULT_FILE.into(), heard: HashMap::new(), dust_since: 0 }
     }
 }
 
@@ -390,6 +398,10 @@ struct App {
     cf_pos: f32,
     cf_target: usize,
     scroll_acc: f32,
+    /// when the pointer or keys were last used, to bring the playing album back after a while
+    idle_since: f64,
+    /// the mosaic should bring the chosen cover into view
+    mosaic_reveal: bool,
     covers: HashMap<String, Cover>,
     cover_tx: Sender<CoverRequest>,
     cover_rx: Receiver<CoverReply>,
@@ -525,6 +537,8 @@ impl App {
             cf_pos: 0.0,
             cf_target: 0,
             scroll_acc: 0.0,
+            idle_since: 0.0,
+            mosaic_reveal: true,
             covers: HashMap::new(),
             cover_tx,
             cover_rx,
@@ -607,6 +621,9 @@ impl App {
         }
         if app.cfg.on_top {
             cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+        }
+        if app.cfg.dust_since == 0 {
+            app.cfg.dust_since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         }
         // for trying things out: VIBES_MUSIC=folder is the only music folder (use with VIBES_PROFILE)
         if let Ok(m) = std::env::var("VIBES_MUSIC") {
@@ -768,14 +785,21 @@ impl App {
         if self.view.is_empty() {
             return;
         }
-        self.cover_center.store(self.view[self.cf_target.min(self.view.len() - 1)], Ordering::Relaxed);
         let center = self.cf_pos.round() as i64;
-        for off in -8i64..=8 {
-            let vi = center + off;
-            if vi < 0 || vi as usize >= self.view.len() {
-                continue;
-            }
-            let ai = self.view[vi as usize];
+        let near: Vec<usize> = (-8i64..=8).map(|o| center + o).filter(|&v| v >= 0 && (v as usize) < self.view.len()).map(|v| v as usize).collect();
+        self.ensure_covers_of(&near, self.view[self.cf_target.min(self.view.len() - 1)]);
+    }
+
+    /// Loads the covers of these places in the view (nearest `first` first) and lets go of
+    /// ones far from them.
+    fn ensure_covers_of(&mut self, places: &[usize], first: usize) {
+        if self.view.is_empty() {
+            return;
+        }
+        self.cover_center.store(first, Ordering::Relaxed);
+        let center = self.cf_pos.round() as i64;
+        for &vi in places {
+            let ai = self.view[vi];
             let key = self.albums[ai].key.clone();
             if self.covers.contains_key(&key) {
                 continue;
@@ -785,13 +809,14 @@ impl App {
             let _ = self.cover_tx.send(CoverRequest { album: ai, key, paths });
         }
         // evict far-away textures
-        if self.covers.len() > 40 {
-            let keep: std::collections::HashSet<String> = (-14i64..=14)
+        if self.covers.len() > 40.max(places.len() + 30) {
+            let mut keep: std::collections::HashSet<String> = (-14i64..=14)
                 .filter_map(|o| {
                     let vi = center + o;
                     (vi >= 0 && (vi as usize) < self.view.len()).then(|| self.albums[self.view[vi as usize]].key.clone())
                 })
                 .collect();
+            keep.extend(places.iter().map(|&vi| self.albums[self.view[vi]].key.clone()));
             self.covers.retain(|k, c| keep.contains(k) || matches!(c, Cover::Pending));
         }
     }
@@ -1124,12 +1149,18 @@ impl App {
         if self.cfg.view == 3 {
             return; // the library uses the arrows and Enter itself
         }
+        if ctx.input(|i| i.key_pressed(Key::M)) && self.cfg.view < 2 {
+            self.cfg.mosaic = !self.cfg.mosaic;
+            self.mosaic_reveal = true;
+        }
         let n = self.view.len();
         if left && self.cf_target > 0 {
             self.cf_target -= 1;
+            self.mosaic_reveal = true;
         }
         if right && self.cf_target + 1 < n {
             self.cf_target += 1;
+            self.mosaic_reveal = true;
         }
         if enter {
             if let Some(&ai) = self.view.get(self.cf_target) {
@@ -1141,7 +1172,7 @@ impl App {
     fn top_bar(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
-            let w = (ui.available_width() - 230.0).clamp(70.0, 190.0);
+            let w = (ui.available_width() - 266.0).clamp(60.0, 190.0);
             self.search_box(ui, w);
             if glass_button(ui, "List", self.cfg.show_list).on_hover_text("Show / hide track list").clicked() {
                 self.cfg.show_list = !self.cfg.show_list;
@@ -1152,8 +1183,14 @@ impl App {
                 (Icon::ViewFlow, "Switch to cover flow")
             };
             if icon_button(ui, vi, false, false).on_hover_text(tip).clicked() {
-                let v = if self.cfg.view == 0 { 1 } else { 0 };
+                // out of the mosaic, back to the look it was in; otherwise swap the two
+                let v = if self.cfg.mosaic { self.cfg.view } else if self.cfg.view == 0 { 1 } else { 0 };
+                self.cfg.mosaic = false;
                 self.set_view(&ctx, v);
+            }
+            if icon_button(ui, Icon::Mosaic, false, self.cfg.mosaic).on_hover_text("All the covers at once (M)").clicked() {
+                self.cfg.mosaic = !self.cfg.mosaic;
+                self.mosaic_reveal = true;
             }
             if icon_button(ui, Icon::Library, false, false).on_hover_text("Library and playlists (L)").clicked() {
                 self.set_view(&ctx, 3);
@@ -1358,6 +1395,137 @@ impl App {
         }
         if let Some(ai) = menu_edit {
             self.open_editor(ctx, ai, None, true);
+        }
+    }
+
+    /// Every album's cover in a grid, as many as fit, the rest a scroll away. A click picks an
+    /// album (its songs show below), a click on the picked one plays it.
+    fn mosaic(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let n = self.view.len();
+        if n == 0 {
+            self.coverflow(ui, ctx);
+            return;
+        }
+        self.cf_target = self.cf_target.min(n - 1);
+        let w = ui.available_width() - 10.0; // the scroll bar
+        let gap = 6.0;
+        let cols = ((w + gap) / (104.0 + gap)).floor().max(2.0) as usize;
+        let tile = (w - gap * (cols - 1) as f32) / cols as f32;
+        let rows = n.div_ceil(cols);
+        let playing = self.queue.get(self.qi).filter(|_| self.audio.has_track()).map(album_key);
+        let reveal = std::mem::take(&mut self.mosaic_reveal);
+        let mut clicked = None;
+        let mut menu: Option<(usize, bool)> = None;
+        let mut seen = vec![];
+        egui::ScrollArea::vertical().id_salt("mosaic").auto_shrink([false, false]).show_viewport(ui, |ui, vp| {
+            ui.set_min_height(rows as f32 * (tile + gap));
+            let origin = ui.min_rect().min;
+            let p = ui.painter().clone();
+            let first = ((vp.top() / (tile + gap)).floor().max(0.0) as usize) * cols;
+            let last = ((((vp.bottom() / (tile + gap)).ceil() as usize) + 1) * cols).min(n);
+            if reveal {
+                let r = Rect::from_min_size(origin + vec2(0.0, (self.cf_target / cols) as f32 * (tile + gap)), vec2(w, tile));
+                ui.scroll_to_rect(r, Some(egui::Align::Center));
+            }
+            for vi in first..last {
+                seen.push(vi);
+                let (row, col) = (vi / cols, vi % cols);
+                let r = Rect::from_min_size(origin + vec2(col as f32 * (tile + gap), row as f32 * (tile + gap)), vec2(tile, tile));
+                let ai = self.view[vi];
+                let resp = ui.interact(r, ui.id().with(("tile", vi)), Sense::click());
+                let lift = ctx.animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+                let r = r.shrink(2.0 - 2.0 * lift);
+                p.rect_filled(r.translate(vec2(0.0, 3.0)), 6.0, Color32::from_black_alpha(70));
+                match self.tex_for(ai) {
+                    Some(t) => {
+                        p.add(egui::epaint::RectShape::filled(r, 6.0, Color32::WHITE).with_texture(t, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))));
+                    }
+                    None => {
+                        let a = &self.albums[ai];
+                        p.rect_filled(r, 6.0, placeholder_color(&a.key));
+                        p.text(r.center(), Align2::CENTER_CENTER, &a.name, FontId::proportional(12.0), Color32::from_white_alpha(200));
+                    }
+                }
+                let picked = vi == self.cf_target;
+                if picked {
+                    p.rect_stroke(r.expand(1.0), 7.0, Stroke::new(2.5, accent_bright()), egui::StrokeKind::Outside);
+                } else {
+                    p.rect_stroke(r, 6.0, Stroke::new(1.0, Color32::from_white_alpha(25)), egui::StrokeKind::Inside);
+                }
+                // the album that is playing wears a small note in its corner
+                if playing.as_deref() == Some(self.albums[ai].key.as_str()) {
+                    let c = r.right_bottom() - vec2(14.0, 14.0);
+                    p.circle_filled(c, 10.0, Color32::from_black_alpha(170));
+                    let s = 4.0;
+                    p.add(Shape::convex_polygon(vec![c + vec2(-s * 0.7, -s), c + vec2(s, 0.0), c + vec2(-s * 0.7, s)], Color32::WHITE, Stroke::NONE));
+                }
+                if resp.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if resp.clicked() {
+                    clicked = Some(vi);
+                }
+                resp.context_menu(|ui| {
+                    if ui.button("Play album").clicked() {
+                        menu = Some((ai, true));
+                        ui.close();
+                    }
+                    if ui.button("Edit album / artwork...").clicked() {
+                        menu = Some((ai, false));
+                        ui.close();
+                    }
+                });
+                let a = &self.albums[ai];
+                resp.on_hover_text(format!("{}\n{}", a.name, a.artist));
+            }
+        });
+        let first = self.view[self.cf_target];
+        self.ensure_covers_of(&seen, first);
+        if let Some(vi) = clicked {
+            if vi == self.cf_target {
+                let ai = self.view[vi];
+                let playing_this = playing.as_deref() == Some(self.albums[ai].key.as_str());
+                if playing_this {
+                    self.toggle_pause();
+                } else {
+                    self.play_album(ai, 0);
+                }
+            } else {
+                self.cf_target = vi;
+            }
+            // the cover flow is where the mosaic left off
+            self.cf_pos = self.cf_target as f32;
+        }
+        match menu {
+            Some((ai, true)) => self.play_album(ai, 0),
+            Some((ai, false)) => self.open_editor(ctx, ai, None, true),
+            None => {}
+        }
+    }
+
+    /// A while after browsing away from the album that is playing, go back to it.
+    fn drift_back(&mut self, ctx: &egui::Context) {
+        const WAIT: f64 = 3.0;
+        let now = ctx.input(|i| i.time);
+        let busy = ctx.input(|i| !i.events.is_empty() || i.pointer.delta() != Vec2::ZERO || i.pointer.any_down() || i.smooth_scroll_delta != Vec2::ZERO);
+        if busy {
+            self.idle_since = now;
+        }
+        if self.cfg.view >= 2 || self.show_settings || self.editor.is_some() || self.lookup.dialog.is_some() || !self.audio.has_track() {
+            return;
+        }
+        let Some(key) = self.queue.get(self.qi).map(album_key) else { return };
+        let Some(vp) = self.view.iter().position(|&a| self.albums[a].key == key) else { return };
+        if vp == self.cf_target {
+            return;
+        }
+        let left = WAIT - (now - self.idle_since);
+        if left <= 0.0 {
+            self.cf_target = vp;
+            self.mosaic_reveal = true;
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(Duration::from_secs_f64(left + 0.02));
         }
     }
 
@@ -1694,117 +1862,180 @@ impl App {
             self.start_scan(ctx);
         }
     }
+    /// The tags and artwork dialog: the cover on the left with its buttons under it, the details
+    /// on the right, Save and Cancel at the bottom.
     fn editor_window(&mut self, ctx: &egui::Context) {
         let Some(mut ed) = self.editor.take() else { return };
-        let mut win_open = true;
         let mut open = true;
         let mut do_save = false;
         let busy = ed.saving.is_some();
         let n_album = ed.album_tracks.len();
-        egui::Window::new("Edit tags & artwork").open(&mut win_open).collapsible(false).default_width(420.0).show(ctx, |ui| {
+        let frame = egui::Frame::new()
+            .fill(Color32::from_rgba_unmultiplied(24, 24, 33, 250))
+            .stroke(Stroke::new(1.0, Color32::from_white_alpha(EDGE)))
+            .corner_radius(egui::CornerRadius::same(18))
+            .inner_margin(egui::Margin::same(20))
+            .shadow(egui::epaint::Shadow { offset: [0, 12], blur: 40, spread: 0, color: Color32::from_black_alpha(150) });
+        let width = (ctx.content_rect().width() - 40.0).clamp(300.0, 640.0);
+        let narrow = width < 520.0;
+        let modal = egui::Modal::new(egui::Id::new("tag_editor")).frame(frame).backdrop_color(Color32::from_black_alpha(120)).show(ctx, |ui| {
+            ui.set_width(width);
+            // title, what is being edited, close
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new("Tags & artwork").size(18.0).strong().color(Color32::WHITE));
+                    let who = if ed.album_scope {
+                        format!("{}  ·  {}", album_name_of(&ed.track), if ed.track.album_artist.is_empty() { &ed.track.artist } else { &ed.track.album_artist })
+                    } else {
+                        format!("{}  ·  {}", ed.track.title, album_name_of(&ed.track))
+                    };
+                    ui.label(egui::RichText::new(who).color(DIM));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    if icon_button(ui, Icon::Close, false, false).on_hover_text("Close (Esc)").clicked() {
+                        open = false;
+                    }
+                });
+            });
+            ui.add_space(10.0);
             ui.add_enabled_ui(!busy, |ui| {
+                // what the changes go to
                 ui.horizontal(|ui| {
                     let mut scope = ed.album_scope;
-                    ui.selectable_value(&mut scope, false, "This song");
-                    ui.selectable_value(&mut scope, true, format!("Whole album ({n_album} songs)"));
+                    if glass_button(ui, &format!("Whole album  ·  {n_album} songs"), scope).clicked() {
+                        scope = true;
+                    }
+                    if glass_button(ui, "This song", !scope).clicked() {
+                        scope = false;
+                    }
                     if scope != ed.album_scope {
                         ed.album_scope = scope;
                         ed.reset_fields();
                         ed.load_current_art(ctx);
                     }
                 });
-                ui.separator();
+                ui.add_space(14.0);
+                let art_side = if narrow { 150.0 } else { 196.0 };
+                let fields_w = width - art_side - 24.0;
                 ui.horizontal_top(|ui| {
-                    // artwork, with its buttons beside it
-                        let size = vec2(128.0, 128.0);
-                        let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+                    // the cover, and what can be done with it
+                    ui.vertical(|ui| {
+                        ui.set_width(art_side);
+                        let (r, resp) = ui.allocate_exact_size(vec2(art_side, art_side), Sense::hover());
+                        let p = ui.painter();
+                        p.add(egui::epaint::RectShape::filled(r.translate(vec2(0.0, 6.0)).expand(2.0), 10.0, Color32::from_black_alpha(90)).with_blur_width(14.0));
                         match &ed.art_tex {
                             Some(t) => {
-                                ui.painter().image(
-                                    t.id(),
-                                    r,
-                                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                                    Color32::WHITE,
-                                );
+                                p.add(egui::epaint::RectShape::filled(r, 10.0, Color32::WHITE).with_texture(t.id(), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))));
                             }
                             None => {
-                                ui.painter().rect_filled(r, 4.0, Color32::from_rgb(30, 30, 38));
-                                ui.painter().text(r.center(), Align2::CENTER_CENTER, "No art", FontId::proportional(14.0), DIM);
+                                p.rect_filled(r, 10.0, Color32::from_rgb(34, 34, 44));
+                                note_glyph(p, r.center() - vec2(0.0, 10.0), 22.0, Color32::from_gray(90));
+                                p.text(r.center() + vec2(0.0, 30.0), Align2::CENTER_CENTER, "No artwork", FontId::proportional(13.0), DIM);
                             }
                         }
-                        ui.painter().rect_stroke(r, 4.0, Stroke::new(1.0, Color32::from_gray(60)), egui::StrokeKind::Inside);
-                    ui.vertical(|ui| {
-                        if ui.button("Choose image...").clicked() {
-                            if let Some(p) = rfd::FileDialog::new()
-                                .add_filter("Images", &["jpg", "jpeg", "png", "webp", "bmp", "gif"])
-                                .pick_file()
-                            {
-                                match std::fs::read(&p) {
-                                    Ok(b) => ed.set_art(ctx, b),
-                                    Err(e) => ed.msg = e.to_string(),
-                                }
-                            }
+                        p.rect_stroke(r, 10.0, Stroke::new(1.0, Color32::from_white_alpha(30)), egui::StrokeKind::Inside);
+                        if resp.hovered() || ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+                            let band = Rect::from_min_max(pos2(r.left(), r.bottom() - 30.0), r.max);
+                            p.add(egui::epaint::RectShape::filled(band, egui::CornerRadius { nw: 0, ne: 0, sw: 10, se: 10 }, Color32::from_black_alpha(170)));
+                            p.text(band.center(), Align2::CENTER_CENTER, "Drop a picture here", FontId::proportional(12.5), Color32::WHITE);
                         }
-                        if ui.button("Paste image").on_hover_text("Paste an image from the clipboard").clicked() {
-                            match arboard::Clipboard::new().and_then(|mut c| c.get_image()) {
-                                Ok(img) => {
-                                    let mut png = Vec::new();
-                                    if let Some(buf) =
-                                        image::RgbaImage::from_raw(img.width as u32, img.height as u32, img.bytes.into_owned())
-                                    {
-                                        let _ = buf.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png);
-                                        ed.set_art(ctx, png);
+                        ui.add_space(10.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                            if glass_button(ui, "Choose...", false).on_hover_text("Pick a picture file").clicked() {
+                                if let Some(p) = rfd::FileDialog::new().add_filter("Images", &["jpg", "jpeg", "png", "webp", "bmp", "gif"]).pick_file() {
+                                    match std::fs::read(&p) {
+                                        Ok(b) => ed.set_art(ctx, b),
+                                        Err(e) => ed.msg = e.to_string(),
                                     }
                                 }
-                                Err(_) => ed.msg = "No image on the clipboard".into(),
                             }
+                            if glass_button(ui, "Paste", false).on_hover_text("Paste a picture from the clipboard").clicked() {
+                                match arboard::Clipboard::new().and_then(|mut c| c.get_image()) {
+                                    Ok(img) => {
+                                        let mut png = Vec::new();
+                                        if let Some(buf) = image::RgbaImage::from_raw(img.width as u32, img.height as u32, img.bytes.into_owned()) {
+                                            let _ = buf.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png);
+                                            ed.set_art(ctx, png);
+                                        }
+                                    }
+                                    Err(_) => ed.msg = "There's no picture on the clipboard".into(),
+                                }
+                            }
+                            if ed.art_tex.is_some() && glass_button(ui, "Remove", false).on_hover_text("Take the artwork out of the files").clicked() {
+                                ed.art = ArtAction::Remove;
+                                ed.art_tex = None;
+                                ed.art_note = "The artwork will be removed".into();
+                            }
+                        });
+                        if !ed.art_note.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new(&ed.art_note).small().color(accent_bright()));
                         }
-                        if ui.button("Remove art").clicked() {
-                            ed.art = ArtAction::Remove;
-                            ed.art_tex = None;
-                            ed.art_note = "Art will be removed".into();
+                        ui.add_space(6.0);
+                        ui.checkbox(&mut ed.save_folder_cover, egui::RichText::new("Also save it as cover.jpg in the album's folder").small());
+                    });
+                    ui.add_space(24.0);
+                    // the details
+                    ui.vertical(|ui| {
+                        ui.set_width(fields_w);
+                        ui.spacing_mut().item_spacing.y = 10.0;
+                        let album_scope = ed.album_scope;
+                        if !album_scope {
+                            tag_field(ui, "Title", &mut ed.title, fields_w);
                         }
-                        ui.label(egui::RichText::new("...or drop an image\nonto the window").small().color(DIM));
-                        ui.label(egui::RichText::new(&ed.art_note).small().color(accent_bright()));
+                        tag_field(ui, "Artist", &mut ed.artist, fields_w);
+                        tag_field(ui, "Album", &mut ed.album, fields_w);
+                        tag_field(ui, "Album artist", &mut ed.album_artist, fields_w);
+                        tag_field(ui, "Genre", &mut ed.genre, fields_w);
+                        ui.horizontal(|ui| {
+                            let n = if album_scope { 2.0 } else { 3.0 };
+                            let w = (fields_w - (n - 1.0) * 10.0) / n;
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            tag_field(ui, "Year", &mut ed.year, w);
+                            if !album_scope {
+                                tag_field(ui, "Track", &mut ed.track_no, w);
+                            }
+                            tag_field(ui, "Disc", &mut ed.disc, w);
+                        });
                     });
                 });
-                ui.add_space(4.0);
-                ui.vertical(|ui| {
-                        egui::Grid::new("fields").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                            let album_scope = ed.album_scope;
-                            if !album_scope {
-                                field_row(ui, "Title", &mut ed.title);
-                            }
-                            field_row(ui, "Artist", &mut ed.artist);
-                            field_row(ui, "Album", &mut ed.album);
-                            field_row(ui, "Album artist", &mut ed.album_artist);
-                            field_row(ui, "Genre", &mut ed.genre);
-                            field_row(ui, "Year", &mut ed.year);
-                            if !album_scope {
-                                field_row(ui, "Track #", &mut ed.track_no);
-                            }
-                            field_row(ui, "Disc #", &mut ed.disc);
-                        });
-                        ui.add_space(4.0);
-                        ui.checkbox(&mut ed.save_folder_cover, "Also save new art as cover.jpg in the folder");
-                });
             });
+            ui.add_space(16.0);
             ui.separator();
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.add_enabled(!busy, egui::Button::new("Save")).clicked() {
-                    do_save = true;
-                }
-                if ui.add_enabled(!busy, egui::Button::new("Cancel")).clicked() {
-                    open = false;
-                }
                 if busy {
                     ui.spinner();
                 }
                 if !ed.msg.is_empty() {
                     ui.label(egui::RichText::new(&ed.msg).color(if busy { DIM } else { ACCENT }));
+                } else {
+                    let changed = [&ed.title, &ed.artist, &ed.album, &ed.album_artist, &ed.genre, &ed.year, &ed.track_no, &ed.disc].iter().filter(|f| f.dirty()).count();
+                    let art = !matches!(ed.art, ArtAction::Keep);
+                    let what = match (changed, art) {
+                        (0, false) => String::new(),
+                        (0, true) => "New artwork".into(),
+                        (n, a) => format!("{n} change{}{}", if n == 1 { "" } else { "s" }, if a { " and new artwork" } else { "" }),
+                    };
+                    if !what.is_empty() {
+                        ui.label(egui::RichText::new(what).color(DIM));
+                    }
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !busy && glass_button(ui, "Save", true).on_hover_text("Write the changes into the music files").clicked() {
+                        do_save = true;
+                    }
+                    if !busy && glass_button(ui, "Cancel", false).clicked() {
+                        open = false;
+                    }
+                });
             });
         });
+        if modal.should_close() && !busy {
+            open = false;
+        }
         // dropped images
         if let Some(b) = self.pending_drop_art.take() {
             ed.set_art(ctx, b);
@@ -1812,7 +2043,7 @@ impl App {
         if do_save {
             self.editor = Some(ed);
             self.start_save(ctx);
-        } else if open && win_open {
+        } else if open {
             self.editor = Some(ed);
         }
     }
@@ -1844,11 +2075,51 @@ impl App {
     }
 }
 
-fn field_row(ui: &mut Ui, label: &str, f: &mut Field) {
-    ui.label(label);
-    let hint = if f.mixed { "(different per song)" } else { "" };
-    ui.add(egui::TextEdit::singleline(&mut f.text).hint_text(hint).desired_width((ui.ctx().content_rect().width() - 140.0).clamp(150.0, 320.0)));
-    ui.end_row();
+/// Resizes the window to inner (points) so that all of it stays on the screen it is on: it is
+/// moved back in when growing would take it past an edge, and made smaller if the screen is.
+fn resize_on_screen(ctx: &egui::Context, inner: Vec2) {
+    use egui::ViewportCommand as C;
+    let (outer, now, ppp, monitor) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().inner_rect, i.pixels_per_point, i.viewport().monitor_size));
+    let work = win::work_area()
+        .map(|[l, t, r, b]| Rect::from_min_max(pos2(l as f32 / ppp, t as f32 / ppp), pos2(r as f32 / ppp, b as f32 / ppp)))
+        .or_else(|| monitor.map(|m| Rect::from_min_size(Pos2::ZERO, m)));
+    let (Some(outer), Some(now), Some(work)) = (outer, now, work) else {
+        ctx.send_viewport_cmd(C::InnerSize(inner));
+        return;
+    };
+    // the title bar and borders around the inside
+    let frame = (outer.size() - now.size()).max(Vec2::ZERO);
+    let size = inner.min(work.size() - frame);
+    let want = size + frame;
+    let x = outer.left().min(work.right() - want.x).max(work.left());
+    let y = outer.top().min(work.bottom() - want.y).max(work.top());
+    ctx.send_viewport_cmd(C::InnerSize(size));
+    // Windows' invisible resize border puts a window at the screen's edge a few points past it
+    if (x - outer.left()).abs() > 8.0 || (y - outer.top()).abs() > 8.0 {
+        ctx.send_viewport_cmd(C::OuterPosition(pos2(x, y)));
+    }
+}
+
+/// One detail in the tags dialog: its name above the box, marked when it has been changed.
+fn tag_field(ui: &mut Ui, label: &str, f: &mut Field, w: f32) {
+    ui.vertical(|ui| {
+        ui.set_width(w);
+        ui.spacing_mut().item_spacing.y = 4.0;
+        let (text, col) = if f.dirty() { (format!("{label}  ·  changed"), accent_bright()) } else { (label.to_string(), DIM) };
+        ui.label(egui::RichText::new(text).small().color(col));
+        let hint = if f.mixed { "Different on each song" } else { "" };
+        ui.add(egui::TextEdit::singleline(&mut f.text).hint_text(hint).desired_width(w).margin(egui::Margin::symmetric(8, 6)));
+    });
+}
+
+/// A music note, for where there is no artwork.
+fn note_glyph(p: &egui::Painter, c: Pos2, s: f32, col: Color32) {
+    let w = (s * 0.12).max(1.5);
+    p.circle_filled(c + vec2(-s * 0.35, s * 0.55), s * 0.28, col);
+    p.circle_filled(c + vec2(s * 0.55, s * 0.4), s * 0.28, col);
+    p.line_segment([c + vec2(-s * 0.1, s * 0.55), c + vec2(-s * 0.1, -s * 0.7)], Stroke::new(w, col));
+    p.line_segment([c + vec2(s * 0.8, s * 0.4), c + vec2(s * 0.8, -s * 0.85)], Stroke::new(w, col));
+    p.line_segment([c + vec2(-s * 0.1, -s * 0.7), c + vec2(s * 0.8, -s * 0.85)], Stroke::new(w * 1.6, col));
 }
 
 fn placeholder_color(key: &str) -> Color32 {
@@ -2090,6 +2361,7 @@ enum Icon {
     Gear,
     ViewArt,
     ViewFlow,
+    Mosaic,
     Collapse,
     Expand,
     Close,
@@ -2099,7 +2371,7 @@ enum Icon {
 
 fn icon_size(icon: Icon, big: bool) -> egui::Vec2 {
     match icon {
-        Icon::Gear | Icon::ViewArt | Icon::ViewFlow | Icon::Collapse | Icon::Expand | Icon::Close | Icon::Library => vec2(34.0, 30.0),
+        Icon::Gear | Icon::ViewArt | Icon::ViewFlow | Icon::Mosaic | Icon::Collapse | Icon::Expand | Icon::Close | Icon::Library => vec2(34.0, 30.0),
         Icon::Shuffle | Icon::Repeat | Icon::RepeatOne => vec2(42.0, 30.0),
         _ if big => vec2(50.0, 38.0),
         _ => vec2(40.0, 34.0),
@@ -2226,6 +2498,11 @@ fn paint_icon_button(p: &egui::Painter, rect: Rect, resp: &Response, icon: Icon,
         Icon::ViewArt => {
             p.rect_stroke(Rect::from_center_size(c, v(14.0, 14.0)), 3.5 * k, Stroke::new(w, col), egui::StrokeKind::Middle);
         }
+        Icon::Mosaic => {
+            for (x, y) in [(-4.0, -4.0), (4.0, -4.0), (-4.0, 4.0), (4.0, 4.0)] {
+                p.rect_filled(Rect::from_center_size(pt(x, y), v(6.4, 6.4)), 1.6 * k, col);
+            }
+        }
         Icon::ViewFlow => {
             p.rect_filled(Rect::from_center_size(c, v(8.0, 13.0)), 2.2 * k, col);
             p.rect_filled(Rect::from_center_size(pt(-7.5, 0.0), v(3.2, 9.0)), 1.4 * k, col.gamma_multiply(0.7));
@@ -2282,17 +2559,17 @@ impl App {
                 win::set_mini(true);
                 ctx.send_viewport_cmd(C::Decorations(false));
                 ctx.send_viewport_cmd(C::MinInnerSize(vec2(120.0, 120.0)));
-                ctx.send_viewport_cmd(C::InnerSize(vec2(self.cfg.mini_size[0], self.cfg.mini_size[1])));
+                resize_on_screen(ctx, vec2(self.cfg.mini_size[0], self.cfg.mini_size[1]));
             }
             3 if from != 3 => {
                 self.show_settings = false;
                 self.eq_open = false;
                 ctx.send_viewport_cmd(C::MinInnerSize(LIBRARY_MIN));
-                ctx.send_viewport_cmd(C::InnerSize(vec2(self.cfg.lib_size[0], self.cfg.lib_size[1]).max(LIBRARY_MIN)));
+                resize_on_screen(ctx, vec2(self.cfg.lib_size[0], self.cfg.lib_size[1]).max(LIBRARY_MIN));
             }
             0 | 1 if from >= 2 => {
                 ctx.send_viewport_cmd(C::MinInnerSize(PLAYER_MIN));
-                ctx.send_viewport_cmd(C::InnerSize(vec2(self.cfg.normal_size[0], self.cfg.normal_size[1])));
+                resize_on_screen(ctx, vec2(self.cfg.normal_size[0], self.cfg.normal_size[1]));
             }
             _ => {}
         }
@@ -2653,6 +2930,23 @@ impl App {
         if let Ok(v) = std::env::var("VIBES_LIB_ROWS") {
                 self.cfg.lib_rows = v == "1";
             }
+            if let Some(z) = std::env::var("VIBES_ZOOM").ok().and_then(|v| v.parse::<f32>().ok()) {
+                self.cfg.lib_zoom = z;
+            }
+            // VIBES_MOSAIC=1: the player shows the mosaic
+            if std::env::var("VIBES_MOSAIC").is_ok() {
+                self.cfg.mosaic = true;
+            }
+            // VIBES_PLAY_AT=n: play album n (muted), then browse to the first album: the view
+            // should drift back to album n
+            if let Some(n) = std::env::var("VIBES_PLAY_AT").ok().and_then(|v| v.parse::<usize>().ok()) {
+                if let Some(&ai) = self.view.get(n) {
+                    self.user_volume(0.0);
+                    self.play_album(ai, 0);
+                    self.cf_target = 0;
+                    self.idle_since = ctx.input(|i| i.time);
+                }
+            }
             // VIBES_ART_SRC=picture opens the case artwork editor on the first album with it;
             // VIBES_ART_SAVE=1 also saves all three parts with the starting selection
             // VIBES_GEN=back,spine: made-up case art styles for every album
@@ -2718,6 +3012,28 @@ impl App {
             if let (Ok(f), Ok(d)) = (std::env::var("VIBES_IMPORT"), std::env::var("VIBES_IMPORT_DEST")) {
                 self.dev_import(PathBuf::from(f), PathBuf::from(d));
             }
+            // VIBES_AGES=1: albums last heard a day, a week, 3 months, 6 months and a year ago in
+            // turn, and every sixth never heard (still wrapped)
+            if std::env::var("VIBES_AGES").is_ok() {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                for (i, a) in self.albums.iter().enumerate() {
+                    if i % 6 == 5 {
+                        self.cfg.heard.remove(&a.key);
+                        for &t in &a.tracks {
+                            self.cfg.plays.remove(&stats::path_key(&self.tracks[t].path));
+                        }
+                    } else {
+                        let days = [1u64, 8, 95, 190, 400][i % 6 % 5];
+                        self.cfg.heard.insert(a.key.clone(), now - days * 86_400);
+                    }
+                }
+            }
+            // VIBES_EDITOR=1: the tags and artwork dialog for the album in front (2: for its first song)
+            if let Ok(v) = std::env::var("VIBES_EDITOR") {
+                if let Some(&ai) = self.view.get(self.cf_target) {
+                    self.open_editor(ctx, ai, None, v != "2");
+                }
+            }
             // VIBES_EXPLORER=folder: the library explorer, on that folder
             if let Ok(at) = std::env::var("VIBES_EXPLORER") {
                 self.dev_explorer(ctx, &at);
@@ -2730,6 +3046,20 @@ impl App {
                     self.cfg.playlists = vec![shelf::Playlist { name: "Friday set".into(), tracks: songs }];
                 }
             }
+        }
+        // VIBES_POS=x,y puts the window there; VIBES_SWITCH=view changes to that view 2 s later
+        if let Some((x, y)) = std::env::var("VIBES_POS").ok().and_then(|s| s.split_once(',').and_then(|(x, y)| Some((x.trim().parse::<f32>().ok()?, y.trim().parse::<f32>().ok()?)))) {
+            if first {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos2(x, y)));
+            }
+        }
+        if let Some(v) = std::env::var("VIBES_SWITCH").ok().and_then(|s| s.parse::<u8>().ok()) {
+            let done = ctx.data(|d| d.get_temp::<bool>(egui::Id::new("dev_switch")).unwrap_or(false));
+            if !done && ctx.input(|i| i.time) > 2.0 {
+                ctx.data_mut(|d| d.insert_temp(egui::Id::new("dev_switch"), true));
+                self.set_view(ctx, v);
+            }
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
         // VIBES_TIDY=choose|preview|apply|undo|split: once the library is read (see dev_tidy)
         if let Ok(what) = std::env::var("VIBES_TIDY") {
@@ -2867,6 +3197,7 @@ impl eframe::App for App {
             self.dev_hooks(&ctx);
             return;
         }
+        self.drift_back(&ctx);
         let controls_t = if player && !busy { fade_in(250.0, win.y) } else { 1.0 };
         let top_t = if busy { 1.0 } else if win.x < 300.0 { 0.0 } else { fade_in(330.0, win.y) };
         let cap_t = fade_in(380.0, win.y);
@@ -2935,7 +3266,11 @@ impl eframe::App for App {
             let cap_h = if cap_t > 0.0 { 40.0 } else { 0.0 };
             let h = (ui.available_height() - cap_h).max(40.0);
             ui.allocate_ui(vec2(ui.available_width(), h), |ui| {
-                self.coverflow(ui, &ctx);
+                if self.cfg.mosaic {
+                    self.mosaic(ui, &ctx);
+                } else {
+                    self.coverflow(ui, &ctx);
+                }
             });
             if cap_t > 0.0 {
                 ui.scope(|ui| {

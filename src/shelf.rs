@@ -400,6 +400,149 @@ struct Look {
     gen_spine: u8,
     /// the plastic of a jewel case
     skin: case_skin::Skin,
+    /// dust settled on it from not being heard, 0 to 1 (stats::dust_of)
+    dust: f32,
+    /// never heard: still in its shrink-wrap
+    wrap: bool,
+    /// where its specks of dust and creases in the wrap fall, the same every frame
+    seed: u64,
+}
+
+/// How far away and how close the library can be looked at.
+const ZOOM_MIN: f32 = 0.7;
+const ZOOM_MAX: f32 = 2.2;
+
+fn rect_quad(r: Rect) -> [Pos2; 4] {
+    [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()]
+}
+
+/// A number from 0 to 1 that is always the same for `seed` and `i`.
+fn rand01(seed: u64, i: u64) -> f32 {
+    let mut z = seed ^ i.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    (z >> 40) as f32 / (1u64 << 24) as f32
+}
+
+fn seed_of(key: &str) -> u64 {
+    key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x1000_0000_01b3))
+}
+
+/// Dust and shrink-wrap over one side of a case, given by its corners as seen upright (top left,
+/// top right, bottom right, bottom left). `up`: a side facing up, where dust settles thickest.
+/// `glint` moves the wrap's shine as the case turns.
+fn aging_quad(p: &egui::Painter, q: [Pos2; 4], dust: f32, wrap: bool, seed: u64, glint: f32, up: bool) {
+    if dust <= 0.01 && !wrap {
+        return;
+    }
+    let at = |u: f32, v: f32| {
+        let top = q[0] + (q[1] - q[0]) * u;
+        let bot = q[3] + (q[2] - q[3]) * u;
+        top + (bot - top) * v
+    };
+    let area = (area(&q)).abs();
+    let size = (q[1] - q[0]).length().min((q[3] - q[0]).length());
+    let mut mesh = egui::Mesh::default();
+    let quad = |mesh: &mut egui::Mesh, pts: [Pos2; 4], cols: [Color32; 4]| {
+        let i = mesh.vertices.len() as u32;
+        for (pt, c) in pts.into_iter().zip(cols) {
+            mesh.colored_vertex(pt, c);
+        }
+        mesh.indices.extend([i, i + 1, i + 2, i, i + 2, i + 3]);
+    };
+    if wrap {
+        // the cellophane: a faint sheen all over, bright bands that slide as the case turns
+        let (f0, f1) = (Color32::from_white_alpha(26), Color32::from_white_alpha(8));
+        quad(&mut mesh, q, [f0, f1, f1, f0]);
+        let cl = |u: f32| u.clamp(0.0, 1.0);
+        for (a, z, slant, alpha) in [(0.06, 0.32, 0.25, 62u8), (0.4, 0.46, 0.25, 50), (0.66, 0.8, 0.32, 26)] {
+            let g = glint * 1.4;
+            let (c0, c1) = (Color32::from_white_alpha(alpha), Color32::from_white_alpha(alpha / 3));
+            quad(&mut mesh, [at(cl(a + g), 0.0), at(cl(z + g), 0.0), at(cl(z + g - slant), 1.0), at(cl(a + g - slant), 1.0)], [c0, c0, c1, c1]);
+        }
+        // a brighter edge where the film is pulled tight over the top
+        let rim = Color32::from_white_alpha(46);
+        let t = (2.0 / size.max(1.0)).min(0.2);
+        quad(&mut mesh, [at(0.0, 0.0), at(1.0, 0.0), at(1.0, t), at(0.0, t)], [rim, rim, Color32::TRANSPARENT, Color32::TRANSPARENT]);
+    }
+    if dust > 0.01 {
+        // a grey film, thickest at the top where dust settles, then specks and a few fibres
+        let col = |a: f32| Color32::from_rgba_unmultiplied(196, 188, 172, a.clamp(0.0, 255.0) as u8);
+        // a matte haze that dulls the colours under it
+        let top = if up { 165.0 } else { 115.0 } * dust;
+        let bot = if up { 135.0 } else { 38.0 } * dust;
+        quad(&mut mesh, q, [col(top), col(top), col(bot), col(bot)]);
+        // soft clumps where it has gathered
+        let clumps = ((dust * area / 1400.0) as u64).min(30);
+        for i in 0..clumps {
+            let c = at(rand01(seed, 500 + i), rand01(seed, 600 + i).powf(if up { 1.0 } else { 2.0 }));
+            let r = 1.5 + rand01(seed, 700 + i) * 3.0 * dust;
+            let k = col(80.0 * dust);
+            let base = mesh.vertices.len() as u32;
+            mesh.colored_vertex(c, k);
+            for j in 0..8 {
+                let a = j as f32 / 8.0 * TAU;
+                mesh.colored_vertex(c + vec2(a.cos(), a.sin() * 0.8) * r, Color32::TRANSPARENT);
+            }
+            for j in 0..8u32 {
+                mesh.indices.extend([base, base + 1 + j, base + 1 + (j + 1) % 8]);
+            }
+        }
+        // and fine grain, most of it near the top
+        let n = ((dust * area / 16.0) as u64).min(900);
+        for i in 0..n {
+            let u = rand01(seed, i * 3);
+            let v = rand01(seed, i * 3 + 1).powf(if up { 1.0 } else { 1.8 });
+            let s = 0.3 + rand01(seed, i * 3 + 2) * 0.55;
+            let c = at(u, v);
+            let k = col((40.0 + 70.0 * dust) * (1.0 - v * 0.5));
+            quad(&mut mesh, [c + vec2(-s, -s), c + vec2(s, -s), c + vec2(s, s), c + vec2(-s, s)], [k; 4]);
+        }
+        p.add(Shape::mesh(mesh));
+        if dust > 0.4 && size > 20.0 {
+            let fibres = ((dust - 0.4) * area / 2200.0).min(14.0) as u64;
+            for i in 0..fibres {
+                let c = at(rand01(seed, 900 + i), rand01(seed, 950 + i).powf(1.5));
+                let ang = rand01(seed, 1000 + i) * TAU;
+                let len = 3.0 + rand01(seed, 1050 + i) * 6.0;
+                let d = vec2(ang.cos(), ang.sin()) * len;
+                let bend = vec2(-d.y, d.x) * 0.25;
+                p.add(Shape::line(vec![c, c + d * 0.5 + bend, c + d], Stroke::new(0.8, col(90.0 * dust))));
+            }
+        }
+    } else {
+        p.add(Shape::mesh(mesh));
+    }
+    if wrap && size > 24.0 {
+        // the film bunches at the corners where it was folded and sealed: small bright wedges
+        // with a crease or two running in from each
+        let cm = egui::Mesh::default();
+        let mut cm = cm;
+        for (k, (u, v)) in [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].into_iter().enumerate() {
+            let du = if u > 0.5 { -1.0 } else { 1.0 };
+            let dv = if v > 0.5 { -1.0 } else { 1.0 };
+            let s1 = 0.05 + rand01(seed, 3000 + k as u64) * 0.06;
+            let s2 = 0.05 + rand01(seed, 3010 + k as u64) * 0.06;
+            let i = cm.vertices.len() as u32;
+            cm.colored_vertex(at(u, v), Color32::from_white_alpha(60));
+            cm.colored_vertex(at(u + du * s1, v), Color32::TRANSPARENT);
+            cm.colored_vertex(at(u, v + dv * s2), Color32::TRANSPARENT);
+            cm.indices.extend([i, i + 1, i + 2]);
+            for j in 0..2u64 {
+                let r = rand01(seed, 3100 + k as u64 * 4 + j);
+                let start = at(u + du * 0.015, v + dv * 0.015);
+                let end = at(u + du * (0.06 + r * 0.12), v + dv * (0.1 + (1.0 - r) * 0.12));
+                let mid = start + (end - start) * 0.5 + vec2(du, -dv) * (1.0 + r * 1.5);
+                let pts = vec![start, mid, end];
+                p.add(Shape::line(pts.iter().map(|&x| x + vec2(0.6, 0.8)).collect(), Stroke::new(0.9, Color32::from_black_alpha(30))));
+                p.add(Shape::line(pts, Stroke::new(0.9, Color32::from_white_alpha(80))));
+            }
+        }
+        p.add(Shape::mesh(cm));
+        // a bright line where the light catches the film's edge
+        p.add(Shape::closed_line(q.iter().map(|&x| x + (at(0.5, 0.5) - x).normalized() * 0.8).collect(), Stroke::new(1.0, Color32::from_white_alpha(38))));
+    }
 }
 
 const PLASTIC: Color32 = Color32::from_rgb(26, 27, 31);
@@ -572,7 +715,7 @@ fn paint_case(p: &egui::Painter, b: &CaseBox, k: &Look, light: f32) {
                         if w >= 9.0 {
                             let (t0, t1) = (v0 + sl.text.0 * (v1 - v0), v0 + sl.text.1 * (v1 - v0));
                             let len = (b.pt(face, 0.5, t1) - b.pt(face, 0.5, t0)).length();
-                            spine_text(p, b.pt(face, 0.5, (t0 + t1) / 2.0), &k.label, (w * 0.55).min(12.0), shade_col(sl.ink, light), len);
+                            spine_text(p, b.pt(face, 0.5, (t0 + t1) / 2.0), &k.label, (w * 0.55).min((w * 0.4).max(12.0)), shade_col(sl.ink, light), len);
                         }
                     }
                     None => {
@@ -580,7 +723,7 @@ fn paint_case(p: &egui::Painter, b: &CaseBox, k: &Look, light: f32) {
                         let w = b.face_width(face);
                         if w >= 9.0 {
                             let len = (b.pt(face, 0.5, 0.95) - b.pt(face, 0.5, 0.05)).length();
-                            spine_text(p, b.pt(face, 0.5, 0.5), &k.label, (w * 0.62).min(12.0), shade_col(text_on(k.tint), light), len);
+                            spine_text(p, b.pt(face, 0.5, 0.5), &k.label, (w * 0.62).min((w * 0.4).max(12.0)), shade_col(text_on(k.tint), light), len);
                         }
                     }
                 }
@@ -653,6 +796,12 @@ fn paint_case(p: &egui::Painter, b: &CaseBox, k: &Look, light: f32) {
                 b.line(p, face, (0.0, 1.0), (1.0, 1.0), Stroke::new(1.0, wa(if vinyl { 30.0 } else { 80.0 })));
                 b.outline(p, face, edge);
             }
+        }
+    }
+    // dust settled on it, or the shrink-wrap of one never played
+    for (i, face) in [Face::Top, Face::Spine, Face::Edge, Face::Back, Face::Front].into_iter().enumerate() {
+        if b.visible(face) && b.face_width(face) > 1.5 {
+            aging_quad(p, b.corners(face), k.dust, k.wrap, k.seed ^ i as u64, glint, face == Face::Top);
         }
     }
 }
@@ -1371,6 +1520,8 @@ impl App {
     fn look(&mut self, ctx: &egui::Context, ai: usize) -> Look {
         let (cover, solid) = self.cover_of(ai);
         let [gen_back, gen_spine] = self.cfg.case_gen.get(&self.albums[ai].key).copied().unwrap_or([0, 0]);
+        let (dust, wrap) = self.age_of(ai);
+        let seed = seed_of(&self.albums[ai].key);
         let a = &self.albums[ai];
         let label = format!("{}  ·  {}", a.artist, a.name);
         Look {
@@ -1386,6 +1537,9 @@ impl App {
             gen_back,
             gen_spine,
             skin: case_skin::skin(ctx),
+            dust,
+            wrap,
+            seed,
         }
     }
 
@@ -1698,6 +1852,40 @@ impl App {
     // ---- shelf and spines --------------------------------------------------
 
     /// mode 0: cases facing out, 1: spines standing up, 2: spines in flat piles
+    /// A little pill in the bottom corner of the shelves: further, how close, closer.
+    fn zoom_buttons(&mut self, ui: &mut Ui, area: Rect) {
+        let pill = Rect::from_min_size(pos2(area.right() - 14.0 - 12.0 - 172.0, area.bottom() - 12.0 - 32.0), vec2(172.0, 32.0));
+        let p = ui.painter();
+        p.rect_filled(pill, 16.0, Color32::from_rgba_unmultiplied(20, 18, 16, 215));
+        p.rect_stroke(pill, 16.0, Stroke::new(1.0, Color32::from_white_alpha(30)), egui::StrokeKind::Inside);
+        let z = &mut self.cfg.lib_zoom;
+        let step = |z: &mut f32, up: bool| *z = (if up { *z * 1.15 } else { *z / 1.15 }).clamp(ZOOM_MIN, ZOOM_MAX);
+        let mut c = ui.new_child(egui::UiBuilder::new().max_rect(pill.shrink2(vec2(4.0, 2.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        c.spacing_mut().item_spacing.x = 4.0;
+        c.spacing_mut().slider_width = 92.0;
+        let round = |c: &mut Ui, text: &str, tip: &str| {
+            let b = egui::Button::new(egui::RichText::new(text).size(17.0).color(Color32::from_gray(225))).frame(false).min_size(vec2(26.0, 26.0));
+            let r = c.add(b).on_hover_text(tip);
+            if r.hovered() {
+                c.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            r.clicked()
+        };
+        if round(&mut c, "\u{2212}", "Further away (Ctrl + wheel)") {
+            step(z, false);
+        }
+        let s = c.add(egui::Slider::new(z, ZOOM_MIN..=ZOOM_MAX).logarithmic(true).show_value(false)).on_hover_text("How close the shelves are");
+        if s.hovered() {
+            c.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if s.double_clicked() {
+            *z = 1.0;
+        }
+        if round(&mut c, "+", "Closer (Ctrl + wheel)") {
+            step(z, true);
+        }
+    }
+
     fn shelf_view(&mut self, ui: &mut Ui, ctx: &egui::Context, area: Rect, mode: u8) {
         let spines = mode != 0;
         let flat = mode == 2;
@@ -1706,17 +1894,27 @@ impl App {
             return;
         }
         let w = area.width() - 14.0; // scroll bar
+        // closer or further: Ctrl and the wheel, or the buttons in the corner
+        if ctx.pointer_hover_pos().is_some_and(|pp| area.contains(pp)) && self.lib.open.is_none() {
+            let z = ctx.input(|i| i.zoom_delta());
+            if z != 1.0 {
+                self.cfg.lib_zoom = (self.cfg.lib_zoom * z).clamp(ZOOM_MIN, ZOOM_MAX);
+            }
+        }
+        let zoom = self.cfg.lib_zoom.clamp(ZOOM_MIN, ZOOM_MAX);
         // the height of a CD; everything else is sized from it
         let (item_h, gap) = if spines {
-            (((area.height() - 60.0) / 2.2).clamp(150.0, 230.0), 3.0)
+            let h = ((area.height() - 60.0) / 2.2).clamp(150.0, 230.0) * zoom;
+            (h.min(area.height() - 110.0).max(90.0), 3.0)
         } else {
-            let h = ((w - 40.0) / 7.2 / CASE_ASPECT).clamp(92.0, 150.0);
+            let h = ((w - 40.0) / 7.2 / CASE_ASPECT).clamp(92.0, 150.0) * zoom;
+            let h = h.min((w - 40.0) / 1.4 / CASE_ASPECT).min(area.height() - 90.0).max(60.0);
             (h, h * 0.08)
         };
         let plank = 18.0;
         let lay = if flat {
             // a case on its back, spine out: as long as the case is tall
-            let sw = (w / 6.0).clamp(150.0, 230.0);
+            let sw = ((w / 6.0).clamp(150.0, 230.0) * zoom).min(w - 60.0).max(100.0);
             let sh = (sw * DEPTH * 142.0 / 125.0 * 1.25).max(15.0);
             let room = (area.height() - 60.0) / 2.0 - 70.0;
             let sizes: HashMap<usize, Vec2> = self.lib.order.iter().map(|&ai| (ai, self.flat_size(ai, sw, sh))).collect();
@@ -1957,6 +2155,9 @@ impl App {
             }
         });
 
+        if self.lib.open.is_none() {
+            self.zoom_buttons(ui, area);
+        }
         if let Some((ai, r, phi)) = clicked {
             self.open_case(ai, r, phi);
         }
@@ -1990,10 +2191,11 @@ impl App {
             if let Some(t) = look.spine {
                 spine_picture(p, r.shrink2(vec2(0.5, 1.0)), t, Color32::from_gray((255.0 * light) as u8), false);
             } else {
-                spine_text(p, pos2(r.center().x, r.top() + r.height() * 0.45), &look.label, (r.width() * 0.62).clamp(6.0, 11.0), text_on(card), r.height() * 0.85);
+                spine_text(p, pos2(r.center().x, r.top() + r.height() * 0.45), &look.label, (r.width() * 0.62).clamp(6.0, (r.width() * 0.38).max(11.0)), text_on(card), r.height() * 0.85);
             }
             p.line_segment([pos2(r.left() + 0.5, r.top()), pos2(r.left() + 0.5, r.bottom())], Stroke::new(1.0, Color32::from_white_alpha(40)));
             p.line_segment([pos2(r.right() - 0.5, r.top()), pos2(r.right() - 0.5, r.bottom())], Stroke::new(1.0, Color32::from_black_alpha(90)));
+            aging_quad(p, rect_quad(r), look.dust, look.wrap, look.seed, 0.0, false);
             return;
         }
         p.rect_filled(r.translate(vec2(2.0, 2.0)), 2.0, Color32::from_black_alpha(80));
@@ -2007,7 +2209,7 @@ impl App {
         } else {
             p.rect_filled(band, 1.5, shade_col(look.tint, light));
             let fg = text_on(look.tint);
-            spine_text(p, pos2(band.center().x, band.top() + band.height() * 0.42), &look.label, 11.5, fg, band.height() * 0.78);
+            spine_text(p, pos2(band.center().x, band.top() + band.height() * 0.42), &look.label, (band.width() * 0.38).max(11.5), fg, band.height() * 0.78);
             let year = self.lib.meta[ai].year;
             if year > 0 {
                 p.text(pos2(band.center().x, band.bottom() - 8.0), Align2::CENTER_CENTER, format!("{:02}", year % 100), FontId::proportional(9.5), fg.gamma_multiply(0.8));
@@ -2015,6 +2217,7 @@ impl App {
         }
         // highlight down the rounded hinge
         p.line_segment([pos2(band.left() + 1.5, band.top()), pos2(band.left() + 1.5, band.bottom())], Stroke::new(1.0, Color32::from_white_alpha(60)));
+        aging_quad(p, rect_quad(r), look.dust, look.wrap, look.seed, 0.0, false);
     }
 
     /// A cassette case standing on its end, its J-card spine out, leaning `lean` to the left
@@ -2051,10 +2254,11 @@ impl App {
                 quad(label_at(v0, v1), shade_col(c, light));
             }
             let t = label_at(text.0, text.1);
-            spine_text_leaning(p, turn(t.center()), &look.label, (band.width() * 0.5).clamp(6.0, 11.5), shade_col(ink, light.max(0.9)), t.height() - 6.0, a);
+            spine_text_leaning(p, turn(t.center()), &look.label, (band.width() * 0.5).clamp(6.0, (band.width() * 0.38).max(11.5)), shade_col(ink, light.max(0.9)), t.height() - 6.0, a);
         }
         let edge = lean_pts(body, pivot, a);
         p.add(Shape::closed_line(edge.to_vec(), Stroke::new(1.0, Color32::from_white_alpha(40))));
+        aging_quad(p, edge, look.dust, look.wrap, look.seed, 0.0, false);
     }
 
     /// A spine of a case lying flat: the standing spine turned a quarter, so its text runs left to right.
@@ -2067,6 +2271,7 @@ impl App {
             p.rect_filled(r, 0.5, card);
             if look.spine.is_none() && look.gen_spine == 0 && r.height() >= 7.0 {
                 elided(p, pos2(r.left() + 8.0, r.center().y), &look.label, (r.height() * 0.8).min(11.0), text_on(card), r.width() - 16.0);
+                aging_quad(p, rect_quad(r), look.dust, look.wrap, look.seed, 0.0, false);
                 return;
             }
         } else {
@@ -2090,6 +2295,7 @@ impl App {
         }
         // the light catches the top edge
         p.line_segment([pos2(band.left(), band.top() + 0.5), pos2(band.right(), band.top() + 0.5)], Stroke::new(1.0, Color32::from_white_alpha(55)));
+        aging_quad(p, rect_quad(r), look.dust, look.wrap, look.seed, 0.0, false);
     }
 
     fn empty_library(&mut self, ui: &mut Ui, area: Rect) {
@@ -2447,10 +2653,7 @@ impl App {
         let spots = self.cfg.case_spots.get(key)?;
         spots
             .iter()
-            .map(|s| {
-                let [x, y, w, h] = s.rect;
-                Rect::from_min_size(insert.min + vec2(x * insert.width(), y * insert.height()), vec2(w * insert.width(), h * insert.height()))
-            })
+            .map(|s| s.bounds(insert))
             .reduce(|a, b| a.union(b))
             .map(|a| a.expand2(vec2(14.0, 8.0)))
     }
@@ -2504,15 +2707,29 @@ impl App {
         let spots = self.cfg.case_spots.get(&key).cloned().unwrap_or_default();
         let ids = self.albums[ai].tracks.clone();
         let p = ui.painter().clone();
+        let pad = vec2(6.0, 3.0);
+        // boxes may be turned and overlap: only the one under the pointer (where it was pressed,
+        // while held) takes part, the smallest if several do
+        let at = ctx.input(|i| if i.pointer.any_down() { i.pointer.press_origin() } else { i.pointer.hover_pos() });
+        let under = at.and_then(|pp| {
+            spots
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.contains(insert, pp, pad))
+                .min_by(|a, b| (a.1.rect[2] * a.1.rect[3]).total_cmp(&(b.1.rect[2] * b.1.rect[3])))
+                .map(|(i, _)| i)
+        });
         for (i, s) in spots.iter().enumerate() {
+            if std::env::var("VIBES_SHOW_SPOTS").is_ok() {
+                p.add(Shape::closed_line(s.quad_padded(insert, pad).to_vec(), Stroke::new(2.0, Color32::YELLOW)));
+            }
+            if under != Some(i) {
+                continue;
+            }
             let Some(n) = ids.iter().position(|&ti| self.tracks[ti].title == s.title) else { continue };
             let ti = ids[n];
-            let [x, y, w, h] = s.rect;
-            let sr = Rect::from_min_size(insert.min + vec2(x * insert.width(), y * insert.height()), vec2(w * insert.width(), h * insert.height())).expand2(vec2(6.0, 3.0));
+            let sr = s.bounds(insert).expand2(pad);
             let resp = ui.interact(sr, ui.id().with(("spot", ai, i)), Sense::click_and_drag());
-            if std::env::var("VIBES_SHOW_SPOTS").is_ok() {
-                p.rect_stroke(sr, 5.0, Stroke::new(2.0, Color32::YELLOW), egui::StrokeKind::Outside);
-            }
             // nothing is drawn over the song: it should feel like clicking the printed title itself
             if resp.hovered() {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);

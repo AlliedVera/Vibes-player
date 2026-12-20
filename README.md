@@ -69,7 +69,7 @@ Vibes starts with your Windows Music folder. To add others, open the gear menu a
 
 ### Library and playlists
 
-Click the bookshelf button at the top, or press **L**. The window grows to fit.
+Click the bookshelf button at the top, or press **L**. The window grows to fit, and moves back onto the screen if growing would push it past an edge.
 
 - **Look** steps through Shelf, Spines and Stacks (right-click to go back). Stacks lays the cases flat, one pile per letter (or decade).
 - **Sort** orders the albums by artist, album, year or recently added, with letter (or decade) dividers. The same menu reverses the order, turns on **Row per letter** (Shelf and Spines start each letter on a new row), and chooses whether CDs, cassettes and records get their own shelves.
@@ -82,6 +82,24 @@ Click the bookshelf button at the top, or press **L**. The window grows to fit.
 - With a back picture, the opened case shows that picture, and you click a song where it is printed to play it (or drag it onto the playlist). When you save a back picture, Vibes reads the song titles printed on it. Reading uses the system's own text recognition, so nothing is sent anywhere.
 - Handwritten or fancy titles often can't be read. In **Case art > Songs**, pick a song and drag a box around it on the picture; Vibes moves on to the next one. Boxes you draw stay when the picture is read again. The same tab can show a song list over the picture instead.
 - No picture of the back or spine? On the **Back** or **Spine** tab of **Case art**, pick one Vibes prints for you: Dark, Paper or Cover for the back, Black, Paper or Bands for the spine. A printed back's songs can be clicked and dragged straight away, with nothing to mark. A picture you add later takes its place.
+
+#### Mosaic
+
+The grid button next to the cover flow button (or **M**) shows every album cover at once, as many as fit, the rest a scroll away. Click a cover to see its songs, click it again to play it. The album that is playing has a small play mark.
+
+When you browse away from the album that is playing, the cover flow (or mosaic) goes back to it after about three seconds without touching anything.
+
+#### Getting closer
+
+The pill in the bottom-right corner of the shelves zooms the library in and out (or hold Ctrl and scroll). Spine text grows with the spines, so close up the titles are easy to read. Double-click the slider to go back to the usual size.
+
+#### Marking songs on the back
+
+In Case art > Songs, scroll over the picture to zoom in on small print and right-drag to move around it. **Full window** (or F11) makes the editor fill the app for a bigger picture. For titles printed at a slant or round a circle, set **Turn of the box** first, then drag the box along the title; picking a song that already has a box lets you turn that box. On the opened case those songs are clicked along their turned boxes.
+
+#### Dust and shrink-wrap
+
+Albums you haven't listened to gather dust: a little after a week, more after three months and six months, and the most after a year. Playing any song from an album, for any length of time, wipes it clean. An album you've never played is still in its shrink-wrap, glossy and creased at the corners, until you first play it. Albums played before this came in start gathering dust from the day you update.
 
 #### Library explorer
 

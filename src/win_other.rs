@@ -8,3 +8,8 @@ pub fn mark_running() {}
 pub fn attach(_window: &impl HasWindowHandle) {}
 
 pub fn set_mini(_on: bool) {}
+
+/// The screen's free area is not asked for here: the window is kept on the main screen instead.
+pub fn work_area() -> Option<[i32; 4]> {
+    None
+}

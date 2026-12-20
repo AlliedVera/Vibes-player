@@ -133,6 +133,12 @@ pub struct ArtEditor {
     mark_song: usize,
     /// where the box being drawn started, as a fraction of the picture
     mark_from: Option<Pos2>,
+    /// the turn new boxes get, in degrees clockwise
+    mark_angle: f32,
+    /// the part of the back picture in view when zoomed in, as fractions of it
+    mark_view: Rect,
+    /// the window fills the whole app
+    full: bool,
 }
 
 impl ArtEditor {
@@ -295,6 +301,7 @@ impl App {
         take(&mut self.cfg.mb_release, old, new);
         take(&mut self.cfg.meta_found, old, new);
         take(&mut self.cfg.meta_checked, old, new);
+        take(&mut self.cfg.heard, old, new);
         if self.cfg.case_back_list.iter().any(|k| k == old) && !self.cfg.case_back_list.iter().any(|k| k == new) {
             self.cfg.case_back_list.retain(|k| k != old);
             self.cfg.case_back_list.push(new.to_string());
@@ -350,6 +357,9 @@ impl App {
             bottom: 0.0,
             mark_song: 0,
             mark_from: None,
+            mark_angle: 0.0,
+            mark_view: Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            full: false,
         });
     }
 
@@ -490,6 +500,20 @@ impl App {
             ed.part = ART_SPINE;
             ed.reset_crop();
         }
+        // VIBES_MARK=zoom: the Songs tab, zoomed in that much, with turned boxes on the first songs;
+        // VIBES_ART_FULL=1: the window filling the app
+        if let Some(z) = std::env::var("VIBES_MARK").ok().and_then(|v| v.parse::<f32>().ok()) {
+            ed.part = ART_BACK;
+            ed.marking = true;
+            ed.src = None;
+            let w = 1.0 / z.max(1.0);
+            ed.mark_view = clamp_view(Rect::from_min_size(pos2(0.2, 0.2), vec2(w, w)));
+            let titles: Vec<String> = self.albums[ai].tracks.iter().map(|&t| self.tracks[t].title.clone()).collect();
+            let spots = titles.iter().take(3).enumerate().map(|(i, t)| crate::ocr::Spot { title: t.clone(), rect: [0.25 + i as f32 * 0.15, 0.3 + i as f32 * 0.12, 0.22, 0.05], manual: true, angle: [-30.0, 0.0, 45.0][i] }).collect();
+            self.cfg.case_spots.insert(ed.key.clone(), spots);
+            ed.mark_angle = -30.0;
+        }
+        ed.full = std::env::var("VIBES_ART_FULL").is_ok();
         self.lib.art_editor = Some(ed);
     }
 
@@ -624,17 +648,20 @@ impl App {
             .inner_margin(egui::Margin::same(18))
             .shadow(egui::epaint::Shadow { offset: [0, 12], blur: 40, spread: 0, color: Color32::from_black_alpha(150) });
         let modal = egui::Modal::new(egui::Id::new("case_art_editor")).frame(frame).backdrop_color(Color32::from_black_alpha(120)).show(ctx, |ui| {
-            ui.set_width(600.0);
+            let screen = ctx.content_rect();
+            ui.set_width(if ed.full { screen.width() - 76.0 } else { 600.0f32.min(screen.width() - 76.0) });
             // the same height on every tab, so the tabs stay put
-            let body_h = (ctx.content_rect().height() - 80.0).min(600.0);
+            let body_h = if ed.full { screen.height() - 80.0 } else { (screen.height() - 80.0).min(600.0) };
             ui.set_min_height(body_h);
             // measured from a fixed line, never from the room left: the window grows to fit,
             // and taking all the room left would make it grow again every frame
             ed.bottom = ui.cursor().top() + body_h - if ed.msg.is_empty() { 0.0 } else { 44.0 };
-            close = self.art_header(ui, &ed);
+            close = self.art_header(ui, &mut ed);
             ui.add_space(12.0);
 
             // what the album comes on: the case, and what is inside it, follow
+            // (left out when the window is full and the songs are being marked: room for the picture)
+            if !(ed.full && ed.marking) {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Comes on").size(13.0).color(Color32::from_gray(205)));
                 let items: Vec<(&str, bool, bool)> = crate::media::FORMATS.iter().map(|f| (*f, false, true)).collect();
@@ -646,6 +673,7 @@ impl App {
                 }
             });
             ui.add_space(8.0);
+            }
 
             // Front, Spine, Back, the songs on the back, what is inside, and the booklet
             let saved = |p: u8| self.cfg.case_art.get(&ed.key).is_some_and(|m| m & p != 0);
@@ -711,7 +739,7 @@ impl App {
     }
 
     /// The cover, the album, and a close button. True when closed.
-    fn art_header(&mut self, ui: &mut Ui, ed: &ArtEditor) -> bool {
+    fn art_header(&mut self, ui: &mut Ui, ed: &mut ArtEditor) -> bool {
         let mut close = false;
         let (tex, solid) = self.cover_of(ed.ai);
         let artist = self.albums[ed.ai].artist.clone();
@@ -737,8 +765,15 @@ impl App {
                 if icon_button(ui, Icon::Close, false, false).on_hover_text("Close (Esc)").clicked() {
                     close = true;
                 }
+                let (label, tip) = if ed.full { ("Smaller", "Back to the usual size (F11)") } else { ("Full window", "Fill the whole window, for a bigger picture (F11)") };
+                if glass_button(ui, label, ed.full).on_hover_text(tip).clicked() {
+                    ed.full = !ed.full;
+                }
             });
         });
+        if ui.input(|i| i.key_pressed(Key::F11)) {
+            ed.full = !ed.full;
+        }
         close
     }
 
@@ -984,7 +1019,7 @@ impl App {
                 ui.painter().rect_filled(bar, 2.0, Color32::from_white_alpha(25));
                 let f = found as f32 / total.max(1) as f32;
                 ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * f, bar.height())), 2.0, accent_bright());
-                if let Some((_, m)) = self.lib.ocr_msg.as_ref().filter(|(k, _)| *k == ed.key) {
+                if let Some((_, m)) = self.lib.ocr_msg.as_ref().filter(|(k, _)| *k == ed.key && !ed.full) {
                     ui.add_space(2.0);
                     ui.label(egui::RichText::new(m).size(12.0).color(DIM));
                 }
@@ -1002,6 +1037,8 @@ impl App {
     }
 
     /// The saved back picture with a box for each song: pick a song, then drag where it is printed.
+    /// The wheel zooms in on the picture and a right or middle drag moves it; boxes can be turned
+    /// for titles printed at a slant or round a circle.
     fn song_marker(&mut self, ui: &mut Ui, ctx: &egui::Context, ed: &mut ArtEditor) {
         let Some(tex) = self.case_art(ctx, ed.ai, ART_BACK) else { return };
         let titles: Vec<String> = self.albums[ed.ai].tracks.iter().map(|&t| self.tracks[t].title.clone()).collect();
@@ -1013,14 +1050,16 @@ impl App {
         let mut changed = false;
         let (ow, oh) = out_size(ART_BACK, ed.fmt);
         let a = ow as f32 / oh as f32;
-        let pic_w = ui.available_width() - 222.0;
-        let pic = vec2(pic_w, pic_w / a);
+        // as big as the room allows, below and beside the list
+        let room = vec2(ui.available_width() - 222.0, (ed.bottom - ui.cursor().top() - 44.0).max(200.0));
+        let pic = if room.x / room.y > a { vec2(room.y * a, room.y) } else { vec2(room.x, room.x / a) };
+        let cur_title = titles[ed.mark_song].clone();
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(210.0);
                 ui.label(egui::RichText::new("Pick a song, then drag a box around it on the picture").size(12.0).color(DIM));
                 ui.add_space(4.0);
-                egui::ScrollArea::vertical().id_salt("mark_songs").max_height(pic.y - 70.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("mark_songs").max_height((pic.y - 150.0).max(120.0)).show(ui, |ui| {
                     for (i, t) in titles.iter().enumerate() {
                         let has = spots.iter().any(|s| s.title == *t);
                         let (row, resp) = ui.allocate_exact_size(vec2(200.0, 28.0), Sense::click());
@@ -1044,17 +1083,57 @@ impl App {
                         elided(p, pos2(row.left() + 32.0, row.center().y), t, 13.5, col, row.width() - 40.0);
                         if resp.clicked() {
                             ed.mark_song = i;
+                            // the turn follows the song's own box, so it can be adjusted
+                            if let Some(s) = spots.iter().find(|s| s.title == *t) {
+                                ed.mark_angle = s.angle;
+                            }
                         }
                         if resp.hovered() {
                             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
                     }
                 });
-                ui.add_space(6.0);
+                ui.add_space(8.0);
+                // the turn of the boxes: new ones get it, and the chosen song's box turns with it
+                ui.label(egui::RichText::new("Turn of the box").size(12.0).color(Color32::from_gray(205)));
                 ui.horizontal(|ui| {
-                    let mine = spots.iter().any(|s| s.title == titles[ed.mark_song]);
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.spacing_mut().slider_width = 84.0;
+                    let before = ed.mark_angle;
+                    if glass_button(ui, "-15\u{b0}", false).on_hover_text("15\u{b0} anticlockwise").clicked() {
+                        ed.mark_angle -= 15.0;
+                    }
+                    ui.add(egui::Slider::new(&mut ed.mark_angle, -180.0..=180.0).show_value(false).step_by(1.0)).on_hover_text("Drag to turn");
+                    if glass_button(ui, "+15\u{b0}", false).on_hover_text("15\u{b0} clockwise").clicked() {
+                        ed.mark_angle += 15.0;
+                    }
+                    ed.mark_angle = (ed.mark_angle + 180.0).rem_euclid(360.0) - 180.0;
+                    if ed.mark_angle != before {
+                        if let Some(s) = spots.iter_mut().find(|s| s.title == cur_title) {
+                            s.angle = ed.mark_angle;
+                            s.manual = true;
+                            changed = true;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(format!("{:.0}\u{b0}", ed.mark_angle)).size(12.0).color(DIM));
+                    if ed.mark_angle != 0.0 {
+                        let straight = egui::Button::new(egui::RichText::new("Straight").size(12.0).color(accent_bright())).frame(false);
+                        if ui.add(straight).clicked() {
+                            ed.mark_angle = 0.0;
+                            if let Some(s) = spots.iter_mut().find(|s| s.title == cur_title) {
+                                s.angle = 0.0;
+                                changed = true;
+                            }
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let mine = spots.iter().any(|s| s.title == cur_title);
                     if ui.add_enabled_ui(mine, |ui| glass_button(ui, "Clear box", false)).inner.clicked() {
-                        spots.retain(|s| s.title != titles[ed.mark_song]);
+                        spots.retain(|s| s.title != cur_title);
                         changed = true;
                     }
                     if ui.add_enabled_ui(!spots.is_empty(), |ui| glass_button(ui, "Clear all", false)).inner.clicked() {
@@ -1064,55 +1143,103 @@ impl App {
                 });
             });
             ui.add_space(4.0);
-            // the picture
-            let (rect, resp) = ui.allocate_exact_size(pic, Sense::drag());
-            let p = ui.painter_at(rect.expand(30.0));
-            p.rect_filled(rect.translate(vec2(0.0, 4.0)).expand(1.0), 8.0, Color32::from_black_alpha(90));
-            egui::Image::new((tex, rect.size())).corner_radius(6).paint_at(ui, rect);
-            let frac = |pp: Pos2| {
-                let f = (pp - rect.min) / rect.size();
-                pos2(f.x.clamp(0.0, 1.0), f.y.clamp(0.0, 1.0))
-            };
-            let on_screen = |f: [f32; 4]| Rect::from_min_size(rect.min + vec2(f[0], f[1]) * rect.size(), vec2(f[2], f[3]) * rect.size());
-            for s in &spots {
-                let Some(n) = titles.iter().position(|t| *t == s.title) else { continue };
-                let sr = on_screen(s.rect).expand2(vec2(3.0, 2.0));
-                let cur = n == ed.mark_song;
-                let col = if cur { accent_bright() } else { Color32::from_white_alpha(150) };
-                p.rect_filled(sr, 4.0, if cur { accent().gamma_multiply(0.3) } else { Color32::from_black_alpha(40) });
-                p.rect_stroke(sr, 4.0, Stroke::new(if cur { 2.0 } else { 1.0 }, col), egui::StrokeKind::Outside);
-                // the song number, just left of its box
-                let c = pos2(sr.left() - 11.0, sr.center().y);
-                p.circle_filled(c, 8.0, col);
-                p.text(c, Align2::CENTER_CENTER, (n + 1).to_string(), FontId::proportional(10.0), Color32::from_gray(20));
-            }
-            if resp.drag_started() {
-                ed.mark_from = resp.interact_pointer_pos().map(frac);
-            }
-            let to = resp.interact_pointer_pos().map(frac);
-            if let (Some(a), Some(b)) = (ed.mark_from, to) {
-                let box_now = Rect::from_two_pos(a, b);
-                p.rect_stroke(on_screen([box_now.min.x, box_now.min.y, box_now.width(), box_now.height()]), 4.0, Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Outside);
-                if resp.drag_stopped() {
-                    if box_now.width() > 0.01 && box_now.height() > 0.005 {
-                        let title = titles[ed.mark_song].clone();
-                        spots.retain(|s| s.title != title);
-                        spots.push(crate::ocr::Spot { title, rect: [box_now.min.x, box_now.min.y, box_now.width(), box_now.height()], manual: true });
-                        changed = true;
-                        // on to the next song that has no box yet
-                        let n = titles.len();
-                        if let Some(next) = (1..n).map(|k| (ed.mark_song + k) % n).find(|&i| !spots.iter().any(|s| s.title == titles[i])) {
-                            ed.mark_song = next;
-                        }
+            ui.vertical(|ui| {
+                // the picture, or the zoomed-in part of it
+                let (rect, resp) = ui.allocate_exact_size(pic, Sense::click_and_drag());
+                let v = ed.mark_view;
+                let zoomed = v.width() < 0.999;
+                // where the whole picture would be on screen
+                let full = Rect::from_min_size(rect.min - v.min.to_vec2() * rect.size() / v.size(), rect.size() / v.size());
+                let p = ui.painter_at(if zoomed { rect } else { rect.expand(30.0) });
+                p.rect_filled(rect.translate(vec2(0.0, 4.0)).expand(1.0), 8.0, Color32::from_black_alpha(90));
+                p.add(egui::epaint::RectShape::filled(rect, 6.0, Color32::WHITE).with_texture(tex, v));
+                let frac = |pp: Pos2| {
+                    let f = (pp - full.min) / full.size();
+                    pos2(f.x.clamp(0.0, 1.0), f.y.clamp(0.0, 1.0))
+                };
+                for s in &spots {
+                    let Some(n) = titles.iter().position(|t| *t == s.title) else { continue };
+                    let q = s.quad_padded(full, vec2(3.0, 2.0));
+                    let cur = n == ed.mark_song;
+                    let col = if cur { accent_bright() } else { Color32::from_white_alpha(150) };
+                    p.add(Shape::convex_polygon(q.to_vec(), if cur { accent().gamma_multiply(0.3) } else { Color32::from_black_alpha(40) }, Stroke::NONE));
+                    p.add(Shape::closed_line(q.to_vec(), Stroke::new(if cur { 2.0 } else { 1.0 }, col)));
+                    // the song number, just before the start of its box
+                    let left_mid = q[0] + (q[3] - q[0]) / 2.0;
+                    let back = (q[0] - q[1]).normalized();
+                    let c = left_mid + back * 11.0;
+                    p.circle_filled(c, 8.0, col);
+                    p.text(c, Align2::CENTER_CENTER, (n + 1).to_string(), FontId::proportional(10.0), Color32::from_gray(20));
+                }
+
+                // zoom with the wheel, towards the pointer
+                if let Some(hp) = resp.hover_pos() {
+                    let (dy, zd) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+                    let k = if zd != 1.0 { 1.0 / zd } else { (1.0 - dy * 0.0025).clamp(0.5, 2.0) };
+                    if k != 1.0 {
+                        let at = pos2(v.min.x + (hp.x - rect.left()) / rect.width() * v.width(), v.min.y + (hp.y - rect.top()) / rect.height() * v.height());
+                        let w = (v.width() * k).clamp(1.0 / 8.0, 1.0);
+                        let s = w / v.width();
+                        let min = at - (at - v.min) * s;
+                        ed.mark_view = clamp_view(Rect::from_min_size(min, vec2(w, w)));
                     }
+                }
+                // move it with a right or middle drag
+                let panning = ui.input(|i| i.pointer.secondary_down() || i.pointer.middle_down());
+                if resp.dragged() && panning && zoomed {
+                    let d = resp.drag_delta() / rect.size() * v.size();
+                    ed.mark_view = clamp_view(ed.mark_view.translate(-d));
+                }
+
+                // draw a box: corner to corner, along the turn
+                if resp.drag_started() && !panning {
+                    ed.mark_from = resp.interact_pointer_pos().map(frac);
+                }
+                let to = resp.interact_pointer_pos().map(frac).filter(|_| !panning);
+                if let (Some(a), Some(b)) = (ed.mark_from, to) {
+                    let sa = full.min + a.to_vec2() * full.size();
+                    let sb = full.min + b.to_vec2() * full.size();
+                    let rot = egui::emath::Rot2::from_angle(ed.mark_angle.to_radians());
+                    let d = rot.inverse() * (sb - sa);
+                    let centre = sa + (sb - sa) / 2.0;
+                    let (w, h) = (d.x.abs() / full.width(), d.y.abs() / full.height());
+                    let cf = (centre - full.min) / full.size();
+                    let new = crate::ocr::Spot { title: cur_title.clone(), rect: [cf.x - w / 2.0, cf.y - h / 2.0, w, h], manual: true, angle: ed.mark_angle };
+                    p.add(Shape::closed_line(new.quad(full).to_vec(), Stroke::new(2.0, Color32::WHITE)));
+                    if resp.drag_stopped() {
+                        if d.x.abs() > 6.0 && d.y.abs() > 3.0 {
+                            spots.retain(|s| s.title != cur_title);
+                            spots.push(new);
+                            changed = true;
+                            // on to the next song that has no box yet
+                            let n = titles.len();
+                            if let Some(next) = (1..n).map(|k| (ed.mark_song + k) % n).find(|&i| !spots.iter().any(|s| s.title == titles[i])) {
+                                ed.mark_song = next;
+                            }
+                        }
+                        ed.mark_from = None;
+                    }
+                } else if resp.drag_stopped() {
                     ed.mark_from = None;
                 }
-            } else if resp.drag_stopped() {
-                ed.mark_from = None;
-            }
-            if resp.hovered() {
-                ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
-            }
+                if resp.hovered() {
+                    ctx.set_cursor_icon(if panning && zoomed { egui::CursorIcon::Move } else { egui::CursorIcon::Crosshair });
+                }
+                // how close, and back to all of it
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let tip = if zoomed { "Scroll to zoom, right-drag to move round the picture" } else { "Scroll over the picture to zoom in on small print" };
+                    ui.label(egui::RichText::new(tip).size(12.0).color(DIM));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if zoomed && glass_button(ui, "Whole picture", false).clicked() {
+                            ed.mark_view = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                        }
+                        if zoomed {
+                            ui.label(egui::RichText::new(format!("{:.0}%", 100.0 / v.width())).size(12.0).color(Color32::from_gray(205)));
+                        }
+                    });
+                });
+            });
         });
         if changed {
             self.cfg.case_spots.insert(ed.key.clone(), spots);
@@ -1192,4 +1319,11 @@ impl App {
             ui.ctx().set_cursor_icon(if ed.grab.is_some() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
         }
     }
+}
+
+/// Keeps the zoomed-in view inside the picture.
+fn clamp_view(v: Rect) -> Rect {
+    let s = v.size().min(vec2(1.0, 1.0));
+    let min = pos2(v.min.x.clamp(0.0, 1.0 - s.x), v.min.y.clamp(0.0, 1.0 - s.y));
+    Rect::from_min_size(min, s)
 }

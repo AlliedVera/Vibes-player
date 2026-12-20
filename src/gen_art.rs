@@ -239,10 +239,10 @@ pub fn paint_spine(p: &egui::Painter, band: Rect, flat: bool, look: &SpineLook, 
     let t = span(look.text.0, look.text.1);
     let ink = shade(look.ink, light.max(0.9));
     if flat {
-        let size = (band.height() * 0.66).clamp(6.0, 12.0);
+        let size = (band.height() * 0.66).clamp(6.0, (band.height() * 0.4).max(12.0));
         elided(p, pos2(t.left() + 3.0, t.center().y), label, size, ink, t.width() - 6.0);
     } else {
-        let size = (band.width() * 0.5).clamp(6.0, 11.5);
+        let size = (band.width() * 0.5).clamp(6.0, (band.width() * 0.38).max(11.5));
         shelf::spine_text(p, t.center(), label, size, ink, t.height() - 6.0);
     }
 }

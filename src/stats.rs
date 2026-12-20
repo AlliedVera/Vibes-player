@@ -11,6 +11,8 @@ pub struct Listen {
     heard: f32,
     counted: bool,
     last_pos: Option<f32>,
+    /// its album was marked as just heard (it isn't dusty any more)
+    dusted: bool,
 }
 
 impl Listen {
@@ -29,6 +31,22 @@ fn counts_after(len: f32) -> f32 {
 /// heard ten times through is about half way.
 pub fn wear_of(plays: u32) -> f32 {
     1.0 - (-(plays as f32) / 140.0).exp()
+}
+
+/// How dusty an album left unheard for `days` looks: none for the first week, then a little,
+/// more after three months, more after six, and the most after a year.
+pub fn dust_of(days: f32) -> f32 {
+    const STEPS: [(f32, f32); 6] = [(6.0, 0.0), (7.0, 0.25), (90.0, 0.5), (182.0, 0.75), (365.0, 1.0), (f32::MAX, 1.0)];
+    let mut last = (0.0, 0.0);
+    for (d, v) in STEPS {
+        if days < d {
+            // within the first day it settles; after that it builds slowly towards the next step
+            let t = ((days - last.0) / (d - last.0)).clamp(0.0, 1.0);
+            return if last.1 == 0.0 { v * t } else { last.1 + (v - last.1) * t * t };
+        }
+        last = (d, v);
+    }
+    1.0
 }
 
 /// The key a song's plays are kept under.
@@ -85,6 +103,11 @@ impl App {
             if d > 0.0 && d < 2.0 {
                 self.listen.heard += d;
                 self.cfg.played_secs += d as f64;
+                // any of a song wipes its album's dust (and takes the wrapping off a new one)
+                if !self.listen.dusted {
+                    self.listen.dusted = true;
+                    self.cfg.heard.insert(album_key(t), now_secs());
+                }
             }
         }
         self.listen.last_pos = Some(pos);
@@ -105,6 +128,18 @@ impl App {
     pub(super) fn plays_on(&self, ai: usize, songs: &[usize]) -> u32 {
         let a = &self.albums[ai];
         songs.iter().filter_map(|&n| a.tracks.get(n)).map(|&ti| self.plays_of(ti)).sum()
+    }
+
+    /// How dusty an album is (0 to 1), and whether it is still in its wrapping: never heard at all.
+    /// Albums heard before Vibes kept track of this count from the day it started to.
+    pub(super) fn age_of(&self, ai: usize) -> (f32, bool) {
+        let key = &self.albums[ai].key;
+        let now = now_secs();
+        let heard = self.cfg.heard.get(key).copied();
+        let fresh = heard.is_none() && self.album_plays(ai) == 0;
+        let since = heard.unwrap_or_else(|| if fresh { self.cfg.dust_since.max(self.lib.meta.get(ai).map_or(0, |m| m.added)) } else { self.cfg.dust_since });
+        let days = now.saturating_sub(since) as f32 / 86_400.0;
+        (if since == 0 { 0.0 } else { dust_of(days) }, fresh)
     }
 
     pub(super) fn album_plays(&self, ai: usize) -> u32 {
@@ -260,6 +295,11 @@ mod tests {
     fn dates_and_wear() {
         assert_eq!(civil(0), (1970, 1, 1));
         assert_eq!(date(1_700_000_000), "14 November 2023");
+        // dust: none for a week, then a little, more at 3 and 6 months, the most at a year
+        assert_eq!(dust_of(3.0), 0.0);
+        assert!((dust_of(7.0) - 0.25).abs() < 0.01 && dust_of(30.0) < 0.3);
+        assert!((dust_of(90.0) - 0.5).abs() < 0.01 && (dust_of(182.0) - 0.75).abs() < 0.01);
+        assert_eq!((dust_of(365.0), dust_of(2000.0)), (1.0, 1.0));
         assert_eq!(wear_of(0), 0.0);
         assert!(wear_of(100) > 0.4 && wear_of(100) < 0.6);
         assert!(wear_of(2000) < 1.0);

@@ -34,6 +34,33 @@ unsafe extern "system" {
     fn CreateMutexW(attrs: *const c_void, owner: i32, name: *const u16) -> isize;
 }
 
+#[repr(C)]
+struct MonitorInfo {
+    size: u32,
+    monitor: WinRect,
+    work: WinRect,
+    flags: u32,
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
+    fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfo) -> i32;
+}
+
+/// The part of the screen the window is on that windows may use (all but the taskbar), in
+/// pixels: left, top, right, bottom.
+pub fn work_area() -> Option<[i32; 4]> {
+    let hwnd = HWND.load(Ordering::Relaxed);
+    if hwnd == 0 {
+        return None;
+    }
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    let mut info = MonitorInfo { size: std::mem::size_of::<MonitorInfo>() as u32, monitor: WinRect { left: 0, top: 0, right: 0, bottom: 0 }, work: WinRect { left: 0, top: 0, right: 0, bottom: 0 }, flags: 0 };
+    // SAFETY: the window handle is ours; info is sized as the call expects
+    let ok = unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) };
+    (ok != 0).then_some([info.work.left, info.work.top, info.work.right, info.work.bottom])
+}
 /// Named mutex the installer and uninstaller look for, so they can ask to close Vibes first.
 /// Never released on purpose: Windows drops it when the process ends.
 pub fn mark_running() {

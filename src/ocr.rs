@@ -2,6 +2,7 @@
 //! recognition: Vision on macOS, Windows.Media.Ocr on Windows. Then finds the album's song
 //! titles among the lines, so each song can be clicked where it is printed.
 
+use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -20,8 +21,45 @@ pub struct Spot {
     /// drawn by hand in the case art editor: reading the picture again leaves it alone
     #[serde(default)]
     pub manual: bool,
+    /// turned this many degrees clockwise about its middle, for titles printed at a slant or
+    /// round a circle; `rect` is the box before turning
+    #[serde(default)]
+    pub angle: f32,
 }
 
+impl Spot {
+    /// The box's corners on a picture shown at `pic`.
+    pub fn quad(&self, pic: egui::Rect) -> [egui::Pos2; 4] {
+        let [x, y, w, h] = self.rect;
+        let c = pic.min + egui::vec2((x + w / 2.0) * pic.width(), (y + h / 2.0) * pic.height());
+        let half = egui::vec2(w * pic.width(), h * pic.height()) / 2.0;
+        let rot = egui::emath::Rot2::from_angle(self.angle.to_radians());
+        [egui::vec2(-half.x, -half.y), egui::vec2(half.x, -half.y), egui::vec2(half.x, half.y), egui::vec2(-half.x, half.y)].map(|v| c + rot * v)
+    }
+
+    /// The box with a little room round it, as its corners.
+    pub fn quad_padded(&self, pic: egui::Rect, pad: egui::Vec2) -> [egui::Pos2; 4] {
+        let rot = egui::emath::Rot2::from_angle(self.angle.to_radians());
+        let signs = [egui::vec2(-1.0, -1.0), egui::vec2(1.0, -1.0), egui::vec2(1.0, 1.0), egui::vec2(-1.0, 1.0)];
+        let q = self.quad(pic);
+        std::array::from_fn(|i| q[i] + rot * (signs[i] * pad))
+    }
+
+    /// Whether `p` is in the box, with `pad` of room round it.
+    pub fn contains(&self, pic: egui::Rect, p: egui::Pos2, pad: egui::Vec2) -> bool {
+        let q = self.quad(pic);
+        let c = egui::pos2((q[0].x + q[2].x) / 2.0, (q[0].y + q[2].y) / 2.0);
+        let local = egui::emath::Rot2::from_angle(-self.angle.to_radians()) * (p - c);
+        let [_, _, w, h] = self.rect;
+        local.x.abs() <= w * pic.width() / 2.0 + pad.x && local.y.abs() <= h * pic.height() / 2.0 + pad.y
+    }
+
+    /// The upright rectangle round the turned box.
+    pub fn bounds(&self, pic: egui::Rect) -> egui::Rect {
+        let q = self.quad(pic);
+        egui::Rect::from_points(&q)
+    }
+}
 #[cfg(target_os = "macos")]
 pub fn recognize(path: &Path) -> Result<Vec<Line>, String> {
     use objc2::AnyThread;
@@ -185,7 +223,7 @@ pub fn match_titles(titles: &[String], lines: &[Line]) -> Vec<Spot> {
         }
         used_t[ti] = true;
         used_l[li] = true;
-        out.push(Spot { title: titles[ti].clone(), rect: lines[li].rect, manual: false });
+        out.push(Spot { title: titles[ti].clone(), rect: lines[li].rect, manual: false, angle: 0.0 });
     }
     out
 }
