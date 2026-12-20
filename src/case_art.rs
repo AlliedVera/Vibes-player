@@ -110,6 +110,29 @@ enum Grab {
     Corner(Pos2),
 }
 
+/// Which part of a song box is held.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum MarkPart {
+    /// a corner (0 top left, clockwise): turns the box about its middle
+    Corner(usize),
+    /// a side (0 top, clockwise): moves that side, the other stays
+    Side(usize),
+    /// anywhere inside: moves the whole box
+    Inside,
+}
+
+/// A song box taken hold of, and how it was when it was.
+#[derive(Clone, Copy)]
+struct MarkGrab {
+    spot: usize,
+    part: MarkPart,
+    /// where the pointer went down, and the box's middle then, on screen
+    from: Pos2,
+    centre: Pos2,
+    angle: f32,
+    rect: [f32; 4],
+}
+
 pub struct ArtEditor {
     pub ai: usize,
     key: String,
@@ -133,8 +156,8 @@ pub struct ArtEditor {
     mark_song: usize,
     /// where the box being drawn started, as a fraction of the picture
     mark_from: Option<Pos2>,
-    /// the turn new boxes get, in degrees clockwise
-    mark_angle: f32,
+    /// the song box being turned, resized or moved
+    mark_grab: Option<MarkGrab>,
     /// the part of the back picture in view when zoomed in, as fractions of it
     mark_view: Rect,
     /// the window fills the whole app
@@ -357,7 +380,7 @@ impl App {
             bottom: 0.0,
             mark_song: 0,
             mark_from: None,
-            mark_angle: 0.0,
+            mark_grab: None,
             mark_view: Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
             full: false,
         });
@@ -511,7 +534,6 @@ impl App {
             let titles: Vec<String> = self.albums[ai].tracks.iter().map(|&t| self.tracks[t].title.clone()).collect();
             let spots = titles.iter().take(3).enumerate().map(|(i, t)| crate::ocr::Spot { title: t.clone(), rect: [0.25 + i as f32 * 0.15, 0.3 + i as f32 * 0.12, 0.22, 0.05], manual: true, angle: [-30.0, 0.0, 45.0][i] }).collect();
             self.cfg.case_spots.insert(ed.key.clone(), spots);
-            ed.mark_angle = -30.0;
         }
         ed.full = std::env::var("VIBES_ART_FULL").is_ok();
         self.lib.art_editor = Some(ed);
@@ -1037,8 +1059,9 @@ impl App {
     }
 
     /// The saved back picture with a box for each song: pick a song, then drag where it is printed.
-    /// The wheel zooms in on the picture and a right or middle drag moves it; boxes can be turned
-    /// for titles printed at a slant or round a circle.
+    /// A box is turned by dragging one of its corners, resized by the handles on its sides and
+    /// moved by dragging inside it. The wheel zooms in on the picture and a right or middle drag
+    /// moves it.
     fn song_marker(&mut self, ui: &mut Ui, ctx: &egui::Context, ed: &mut ArtEditor) {
         let Some(tex) = self.case_art(ctx, ed.ai, ART_BACK) else { return };
         let titles: Vec<String> = self.albums[ed.ai].tracks.iter().map(|&t| self.tracks[t].title.clone()).collect();
@@ -1059,7 +1082,7 @@ impl App {
                 ui.set_width(210.0);
                 ui.label(egui::RichText::new("Pick a song, then drag a box around it on the picture").size(12.0).color(DIM));
                 ui.add_space(4.0);
-                egui::ScrollArea::vertical().id_salt("mark_songs").max_height((pic.y - 150.0).max(120.0)).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("mark_songs").max_height((pic.y - 120.0).max(120.0)).show(ui, |ui| {
                     for (i, t) in titles.iter().enumerate() {
                         let has = spots.iter().any(|s| s.title == *t);
                         let (row, resp) = ui.allocate_exact_size(vec2(200.0, 28.0), Sense::click());
@@ -1083,10 +1106,6 @@ impl App {
                         elided(p, pos2(row.left() + 32.0, row.center().y), t, 13.5, col, row.width() - 40.0);
                         if resp.clicked() {
                             ed.mark_song = i;
-                            // the turn follows the song's own box, so it can be adjusted
-                            if let Some(s) = spots.iter().find(|s| s.title == *t) {
-                                ed.mark_angle = s.angle;
-                            }
                         }
                         if resp.hovered() {
                             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1094,42 +1113,21 @@ impl App {
                     }
                 });
                 ui.add_space(8.0);
-                // the turn of the boxes: new ones get it, and the chosen song's box turns with it
-                ui.label(egui::RichText::new("Turn of the box").size(12.0).color(Color32::from_gray(205)));
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.spacing_mut().slider_width = 84.0;
-                    let before = ed.mark_angle;
-                    if glass_button(ui, "-15\u{b0}", false).on_hover_text("15\u{b0} anticlockwise").clicked() {
-                        ed.mark_angle -= 15.0;
-                    }
-                    ui.add(egui::Slider::new(&mut ed.mark_angle, -180.0..=180.0).show_value(false).step_by(1.0)).on_hover_text("Drag to turn");
-                    if glass_button(ui, "+15\u{b0}", false).on_hover_text("15\u{b0} clockwise").clicked() {
-                        ed.mark_angle += 15.0;
-                    }
-                    ed.mark_angle = (ed.mark_angle + 180.0).rem_euclid(360.0) - 180.0;
-                    if ed.mark_angle != before {
-                        if let Some(s) = spots.iter_mut().find(|s| s.title == cur_title) {
-                            s.angle = ed.mark_angle;
-                            s.manual = true;
-                            changed = true;
-                        }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(format!("{:.0}\u{b0}", ed.mark_angle)).size(12.0).color(DIM));
-                    if ed.mark_angle != 0.0 {
-                        let straight = egui::Button::new(egui::RichText::new("Straight").size(12.0).color(accent_bright())).frame(false);
-                        if ui.add(straight).clicked() {
-                            ed.mark_angle = 0.0;
-                            if let Some(s) = spots.iter_mut().find(|s| s.title == cur_title) {
+                // how the chosen song's box is turned, and a way to straighten it
+                if let Some(s) = spots.iter_mut().find(|s| s.title == cur_title) {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(format!("Turned {:.0}\u{b0}", s.angle)).size(12.0).color(Color32::from_gray(205)));
+                        if s.angle != 0.0 {
+                            let straight = egui::Button::new(egui::RichText::new("Straighten").size(12.0).color(accent_bright())).frame(false);
+                            if ui.add(straight).clicked() {
                                 s.angle = 0.0;
                                 changed = true;
                             }
                         }
-                    }
-                });
-                ui.add_space(8.0);
+                    });
+                    ui.label(egui::RichText::new("Drag a corner to turn it (Shift: in steps of 15\u{b0}), a side to resize it, the inside to move it").size(11.5).color(DIM));
+                    ui.add_space(6.0);
+                }
                 ui.horizontal(|ui| {
                     let mine = spots.iter().any(|s| s.title == cur_title);
                     if ui.add_enabled_ui(mine, |ui| glass_button(ui, "Clear box", false)).inner.clicked() {
@@ -1157,9 +1155,48 @@ impl App {
                     let f = (pp - full.min) / full.size();
                     pos2(f.x.clamp(0.0, 1.0), f.y.clamp(0.0, 1.0))
                 };
-                for s in &spots {
+                let pointer = ctx.pointer_hover_pos().filter(|pp| rect.expand(12.0).contains(*pp));
+                let panning = ui.input(|i| i.pointer.secondary_down() || i.pointer.middle_down());
+
+                // what a press at `pp` takes hold of: a corner (turn), a side (resize), the inside (move)
+                let grab_at = |pp: Pos2, spots: &[crate::ocr::Spot]| -> Option<(usize, MarkPart)> {
+                    let cur = spots.iter().position(|s| s.title == cur_title);
+                    // the nearest handle of any box; the chosen song's box wins a near tie
+                    let mut best: Option<(f32, usize, MarkPart)> = None;
+                    for (i, s) in spots.iter().enumerate() {
+                        let q = s.quad(full);
+                        let bonus = if Some(i) == cur { 3.0 } else { 0.0 };
+                        let mut take = |d: f32, part: MarkPart, reach: f32| {
+                            let d = d - bonus;
+                            if d < reach && best.is_none_or(|b| d < b.0) {
+                                best = Some((d, i, part));
+                            }
+                        };
+                        for (c, &corner) in q.iter().enumerate() {
+                            take((corner - pp).length(), MarkPart::Corner(c), 10.0);
+                        }
+                        // a side handle only where the side is long enough to leave room to move it
+                        for e in 0..4 {
+                            let (a, b) = (q[e], q[(e + 1) % 4]);
+                            let across = (q[(e + 2) % 4] - b).length();
+                            if across > 22.0 {
+                                take(((a + (b - a) / 2.0) - pp).length(), MarkPart::Side(e), 7.0);
+                            }
+                        }
+                    }
+                    if let Some((_, i, part)) = best {
+                        return Some((i, part));
+                    }
+                    // inside: the chosen box, else the smallest one there
+                    let inside: Vec<usize> = (0..spots.len()).filter(|&i| spots[i].contains(full, pp, Vec2::ZERO)).collect();
+                    let pick = inside.iter().copied().find(|&i| Some(i) == cur).or_else(|| inside.iter().copied().min_by(|&a, &b| (spots[a].rect[2] * spots[a].rect[3]).total_cmp(&(spots[b].rect[2] * spots[b].rect[3]))));
+                    pick.map(|i| (i, MarkPart::Inside))
+                };
+                let hover_grab = pointer.filter(|_| ed.mark_grab.is_none() && ed.mark_from.is_none()).and_then(|pp| grab_at(pp, &spots));
+
+                for (i, s) in spots.iter().enumerate() {
                     let Some(n) = titles.iter().position(|t| *t == s.title) else { continue };
-                    let q = s.quad_padded(full, vec2(3.0, 2.0));
+                    let q = s.quad(full);
                     let cur = n == ed.mark_song;
                     let col = if cur { accent_bright() } else { Color32::from_white_alpha(150) };
                     p.add(Shape::convex_polygon(q.to_vec(), if cur { accent().gamma_multiply(0.3) } else { Color32::from_black_alpha(40) }, Stroke::NONE));
@@ -1170,6 +1207,21 @@ impl App {
                     let c = left_mid + back * 11.0;
                     p.circle_filled(c, 8.0, col);
                     p.text(c, Align2::CENTER_CENTER, (n + 1).to_string(), FontId::proportional(10.0), Color32::from_gray(20));
+                    // handles on the chosen box and the one under the pointer
+                    if cur || hover_grab.is_some_and(|(k, _)| k == i) {
+                        for (k, &c) in q.iter().enumerate() {
+                            let hot = hover_grab == Some((i, MarkPart::Corner(k)));
+                            p.circle_filled(c, if hot { 6.0 } else { 4.5 }, Color32::WHITE);
+                            p.circle_stroke(c, if hot { 6.0 } else { 4.5 }, Stroke::new(1.2, accent()));
+                        }
+                        for e in 0..4 {
+                            let m = q[e] + (q[(e + 1) % 4] - q[e]) / 2.0;
+                            let hot = hover_grab == Some((i, MarkPart::Side(e)));
+                            let r = Rect::from_center_size(m, Vec2::splat(if hot { 9.0 } else { 7.0 }));
+                            p.rect_filled(r, 1.5, Color32::WHITE);
+                            p.rect_stroke(r, 1.5, Stroke::new(1.2, accent()), egui::StrokeKind::Middle);
+                        }
+                    }
                 }
 
                 // zoom with the wheel, towards the pointer
@@ -1185,29 +1237,79 @@ impl App {
                     }
                 }
                 // move it with a right or middle drag
-                let panning = ui.input(|i| i.pointer.secondary_down() || i.pointer.middle_down());
                 if resp.dragged() && panning && zoomed {
                     let d = resp.drag_delta() / rect.size() * v.size();
                     ed.mark_view = clamp_view(ed.mark_view.translate(-d));
                 }
 
-                // draw a box: corner to corner, along the turn
+                // a press takes hold of a box, or starts drawing a new one
                 if resp.drag_started() && !panning {
-                    ed.mark_from = resp.interact_pointer_pos().map(frac);
+                    let pp = ctx.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
+                    match pp.and_then(|pp| grab_at(pp, &spots).map(|g| (pp, g))) {
+                        Some((pp, (i, part))) => {
+                            if let Some(n) = titles.iter().position(|t| *t == spots[i].title) {
+                                ed.mark_song = n;
+                            }
+                            let s = &spots[i];
+                            let q = s.quad(full);
+                            let centre = q[0] + (q[2] - q[0]) / 2.0;
+                            ed.mark_grab = Some(MarkGrab { spot: i, part, from: pp, centre, angle: s.angle, rect: s.rect });
+                        }
+                        None => ed.mark_from = pp.map(frac),
+                    }
                 }
-                let to = resp.interact_pointer_pos().map(frac).filter(|_| !panning);
-                if let (Some(a), Some(b)) = (ed.mark_from, to) {
-                    let sa = full.min + a.to_vec2() * full.size();
-                    let sb = full.min + b.to_vec2() * full.size();
-                    let rot = egui::emath::Rot2::from_angle(ed.mark_angle.to_radians());
-                    let d = rot.inverse() * (sb - sa);
-                    let centre = sa + (sb - sa) / 2.0;
-                    let (w, h) = (d.x.abs() / full.width(), d.y.abs() / full.height());
-                    let cf = (centre - full.min) / full.size();
-                    let new = crate::ocr::Spot { title: cur_title.clone(), rect: [cf.x - w / 2.0, cf.y - h / 2.0, w, h], manual: true, angle: ed.mark_angle };
+                let now = resp.interact_pointer_pos().filter(|_| !panning);
+                // turning, resizing or moving a box
+                if let (Some(g), Some(pp)) = (ed.mark_grab, now) {
+                    if let Some(s) = spots.get_mut(g.spot) {
+                        let [x, y, w, h] = g.rect;
+                        let half = vec2(w * full.width(), h * full.height()) / 2.0;
+                        match g.part {
+                            MarkPart::Corner(_) => {
+                                let a0 = (g.from - g.centre).angle();
+                                let a1 = (pp - g.centre).angle();
+                                let mut ang = g.angle + (a1 - a0).to_degrees();
+                                if ui.input(|i| i.modifiers.shift) {
+                                    ang = (ang / 15.0).round() * 15.0;
+                                }
+                                s.angle = (ang + 180.0).rem_euclid(360.0) - 180.0;
+                            }
+                            MarkPart::Inside => {
+                                let d = (pp - g.from) / full.size();
+                                s.rect = [x + d.x, y + d.y, w, h];
+                            }
+                            MarkPart::Side(e) => {
+                                // the opposite side stays where it is
+                                let rot = egui::emath::Rot2::from_angle(g.angle.to_radians());
+                                let local = rot.inverse() * (pp - g.centre);
+                                let (mut lo, mut hi) = (-half, half);
+                                match e {
+                                    0 => lo.y = local.y.min(hi.y - 4.0),
+                                    1 => hi.x = local.x.max(lo.x + 6.0),
+                                    2 => hi.y = local.y.max(lo.y + 4.0),
+                                    _ => lo.x = local.x.min(hi.x - 6.0),
+                                }
+                                let centre = g.centre + rot * ((lo + hi) / 2.0);
+                                let size = hi - lo;
+                                let cf = (centre - full.min) / full.size();
+                                let (nw, nh) = (size.x / full.width(), size.y / full.height());
+                                s.rect = [cf.x - nw / 2.0, cf.y - nh / 2.0, nw, nh];
+                            }
+                        }
+                        s.manual = true;
+                        changed = true;
+                    }
+                    if resp.drag_stopped() || !ctx.input(|i| i.pointer.primary_down()) {
+                        ed.mark_grab = None;
+                    }
+                    ctx.set_cursor_icon(if matches!(g.part, MarkPart::Inside) { egui::CursorIcon::Move } else { egui::CursorIcon::PointingHand });
+                } else if let (Some(a), Some(b)) = (ed.mark_from, now) {
+                    // drawing a new box, corner to corner
+                    let box_now = Rect::from_two_pos(a, frac(b));
+                    let new = crate::ocr::Spot { title: cur_title.clone(), rect: [box_now.min.x, box_now.min.y, box_now.width(), box_now.height()], manual: true, angle: 0.0 };
                     p.add(Shape::closed_line(new.quad(full).to_vec(), Stroke::new(2.0, Color32::WHITE)));
                     if resp.drag_stopped() {
-                        if d.x.abs() > 6.0 && d.y.abs() > 3.0 {
+                        if box_now.width() * full.width() > 6.0 && box_now.height() * full.height() > 3.0 {
                             spots.retain(|s| s.title != cur_title);
                             spots.push(new);
                             changed = true;
@@ -1221,9 +1323,16 @@ impl App {
                     }
                 } else if resp.drag_stopped() {
                     ed.mark_from = None;
+                    ed.mark_grab = None;
                 }
-                if resp.hovered() {
-                    ctx.set_cursor_icon(if panning && zoomed { egui::CursorIcon::Move } else { egui::CursorIcon::Crosshair });
+                if resp.hovered() && ed.mark_grab.is_none() {
+                    let icon = match hover_grab {
+                        _ if panning && zoomed => egui::CursorIcon::Move,
+                        Some((_, MarkPart::Inside)) => egui::CursorIcon::Move,
+                        Some(_) => egui::CursorIcon::PointingHand,
+                        None => egui::CursorIcon::Crosshair,
+                    };
+                    ctx.set_cursor_icon(icon);
                 }
                 // how close, and back to all of it
                 ui.add_space(6.0);

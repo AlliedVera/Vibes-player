@@ -1946,7 +1946,8 @@ impl App {
             _ => None,
         };
         // over a record bin the wheel flips through it rather than scrolling the shelves
-        let over_bin = ctx.pointer_hover_pos().is_some_and(|pp| area.contains(pp) && self.lib.bin_rects.iter().any(|r| r.contains(pp)));
+        // only a sideways scroll (or Shift and the wheel) flips through a bin; the wheel itself scrolls the shelves
+        let over_bin = ctx.input(|i| i.smooth_scroll_delta.x != 0.0) && ctx.pointer_hover_pos().is_some_and(|pp| area.contains(pp) && self.lib.bin_rects.iter().any(|r| r.contains(pp)));
         self.lib.bin_rects.clear();
 
         let mut clicked: Option<(usize, Rect, f32)> = None;
@@ -2048,7 +2049,7 @@ impl App {
                                 p.galley(pill.min + vec2(6.0, 3.0), g, Color32::WHITE);
                             }
                             if hov && n > 1 {
-                                self.lib.wheel += ctx.input(|i| i.smooth_scroll_delta.y + i.smooth_scroll_delta.x);
+                                self.lib.wheel += ctx.input(|i| i.smooth_scroll_delta.x);
                                 let mut c = cur;
                                 while self.lib.wheel > 30.0 {
                                     c = (c + n - 1) % n;
@@ -2075,7 +2076,7 @@ impl App {
                             });
                             if hov {
                                 let a = &self.albums[ai];
-                                let more = if n > 1 { format!("\nScroll to flip through {n} records") } else { String::new() };
+                                let more = if n > 1 { format!("\nShift + scroll to flip through {n} records") } else { String::new() };
                                 resp.on_hover_text(format!("{}\n{}{more}", a.name, a.artist));
                             }
                         }

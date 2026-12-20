@@ -384,7 +384,10 @@ struct DemoJob {
 }
 
 struct ScanJob {
-    rx: Receiver<Vec<Track>>,
+    /// the songs found, or nothing when a quiet look found no change
+    rx: Receiver<Option<Vec<Track>>>,
+    /// a look for new or changed files while the app runs: says nothing unless something changed
+    quiet: bool,
     progress: Arc<AtomicUsize>,
 }
 
@@ -454,6 +457,10 @@ struct App {
     demo: Option<DemoJob>,
     /// a folder was added while a scan was running: scan again when it ends
     rescan: bool,
+    /// when the music folders were last looked through, to notice songs added since
+    scanned_at: f64,
+    /// when the view last changed: the window is still on its way to the new size for a moment
+    switched_at: f64,
     /// how much of the playing song has been heard, to count it as played
     listen: stats::Listen,
     /// album key -> whether a cover was found for it (kept when its picture is let go)
@@ -586,6 +593,8 @@ impl App {
             lib: Default::default(),
             demo: None,
             rescan: false,
+            scanned_at: 0.0,
+            switched_at: -10.0,
             listen: Default::default(),
             cover_seen: HashMap::new(),
             lookup: Default::default(),
@@ -667,9 +676,27 @@ impl App {
     }
 
     fn start_scan(&mut self, ctx: &egui::Context) {
+        self.scan_folders(ctx, false);
+    }
+
+    /// Looks for songs added, changed or removed since the last look: when the window is come
+    /// back to, and every couple of minutes. Nothing changes on screen unless something did.
+    fn watch_folders(&mut self, ctx: &egui::Context) {
+        const EVERY: f64 = 120.0;
+        let now = ctx.input(|i| i.time);
+        let back = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true))));
+        let since = now - self.scanned_at;
+        if (back && since > 5.0) || since > EVERY {
+            self.scan_folders(ctx, true);
+        }
+        ctx.request_repaint_after(Duration::from_secs_f64((EVERY - since).max(1.0)));
+    }
+
+    fn scan_folders(&mut self, ctx: &egui::Context, quiet: bool) {
         if self.scan.is_some() {
             return;
         }
+        self.scanned_at = ctx.input(|i| i.time);
         let folders = self.enabled_folders();
         if folders.is_empty() {
             return;
@@ -680,12 +707,15 @@ impl App {
         std::thread::Builder::new()
             .name("scan".into())
             .spawn(move || {
+                let sig = |v: &[Track]| v.iter().map(|t| (t.path.clone(), t.mtime, t.size)).collect::<std::collections::HashSet<_>>();
+                let before = quiet.then(|| sig(&cache));
                 let t = scan(&folders, cache, &p2);
-                let _ = tx.send(t);
+                let same = before.is_some_and(|b| b == sig(&t));
+                let _ = tx.send((!same).then_some(t));
                 ctx2.request_repaint();
             })
             .ok();
-        self.scan = Some(ScanJob { rx, progress });
+        self.scan = Some(ScanJob { rx, progress, quiet });
     }
 
     fn save_cache(&self) {
@@ -751,8 +781,22 @@ impl App {
         let done = self.scan.as_ref().and_then(|s| s.rx.try_recv().ok());
         if let Some(t) = done {
             self.scan = None;
+            let Some(t) = t else { return }; // nothing new
+            // the albums are numbered afresh: keep an open case on its album, by name
+            let open_key = self.lib.open.as_ref().and_then(|o| self.albums.get(o.ai)).map(|a| a.key.clone());
             self.tracks = t;
             self.rebuild(None);
+            if let Some(k) = open_key {
+                match self.albums.iter().position(|a| a.key == k) {
+                    Some(ai) => {
+                        if let Some(o) = self.lib.open.as_mut() {
+                            o.ai = ai;
+                        }
+                    }
+                    None => self.lib.open = None,
+                }
+            }
+            self.lib.drag = None;
             self.save_cache();
             if std::mem::take(&mut self.rescan) {
                 self.start_scan(ctx);
@@ -1799,7 +1843,7 @@ impl App {
                     if let Some(d) = &self.demo {
                         ui.label(format!("Making demo albums... {} / {}", d.progress.load(Ordering::Relaxed), demo::total_files()));
                     }
-                    if let Some(s) = &self.scan {
+                    if let Some(s) = self.scan.as_ref().filter(|s| !s.quiet) {
                         ui.label(format!("Scanning... {} files", s.progress.load(Ordering::Relaxed)));
                     } else {
                         ui.label(
@@ -2538,6 +2582,10 @@ impl App {
         use egui::ViewportCommand as C;
         let from = self.cfg.view;
         let size = ctx.input(|i| i.viewport().inner_rect).map(|r| [r.width(), r.height()]);
+        // a switch straight after another: the window hasn't got to its size yet, so it isn't one to keep
+        let settled = ctx.input(|i| i.time) - self.switched_at > 0.6;
+        self.switched_at = ctx.input(|i| i.time);
+        let size = size.filter(|_| settled);
         // each kind of view keeps its own window size
         if let Some(s) = size {
             match from {
@@ -3127,6 +3175,7 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_scan(ctx);
+        self.watch_folders(ctx);
         self.poll_backup(ctx);
         self.tick_tray(ctx);
         self.poll_demo(ctx);
@@ -3213,7 +3262,9 @@ impl eframe::App for App {
 
         if self.cfg.view == 3 {
             // a size saved before there was a minimum, or set some other way: grow to it
-            if (win.x < LIBRARY_MIN.x - 1.0 || win.y < LIBRARY_MIN.y - 1.0) && !ctx.input(|i| i.pointer.any_down()) {
+            // (not just after switching here: the window is still on its way to the library's size)
+            let settled = ctx.input(|i| i.time) - self.switched_at > 1.0;
+            if settled && (win.x < LIBRARY_MIN.x - 1.0 || win.y < LIBRARY_MIN.y - 1.0) && !ctx.input(|i| i.pointer.any_down()) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(win.max(LIBRARY_MIN)));
             }
             egui::CentralPanel::default()
@@ -3283,6 +3334,35 @@ impl eframe::App for App {
         self.editor_window(&ctx);
         self.lookup_window(&ctx);
         self.dev_hooks(&ctx);
+    }
+
+    /// For trying things out: VIBES_DRAG=x0,y0,x1,y1,t presses at the first point t seconds in,
+    /// drags to the second over half a second and lets go.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let Some(v) = std::env::var("VIBES_DRAG").ok() else { return };
+        let n: Vec<f32> = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+        let (Some(time), &[x0, y0, x1, y1, t]) = (raw.time, &n[..]) else { return };
+        let k = ((time as f32 - t) / 0.5).clamp(0.0, 1.0);
+        let at = pos2(x0 + (x1 - x0) * k, y0 + (y1 - y0) * k);
+        let modifiers = egui::Modifiers::default();
+        let since = time as f32 - t;
+        if (-0.3..1.4).contains(&since) {
+            raw.events.push(egui::Event::PointerMoved(at));
+        }
+        // 0 not yet, 1 pressed, 2 let go
+        let id = egui::Id::new("dev_drag");
+        let state = _ctx.data(|d| d.get_temp::<u8>(id).unwrap_or(0));
+        if state == 0 && since >= 0.0 {
+            raw.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers });
+            _ctx.data_mut(|d| d.insert_temp(id, 1u8));
+        }
+        if state == 1 && since >= 1.0 {
+            raw.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers });
+            _ctx.data_mut(|d| d.insert_temp(id, 2u8));
+        }
+        if since < 1.5 {
+            _ctx.request_repaint();
+        }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {

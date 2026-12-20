@@ -69,7 +69,7 @@ Vibes starts with your Windows Music folder. To add others, open the gear menu a
 
 ### Library and playlists
 
-Click the bookshelf button at the top, or press **L**. The window grows to fit, and moves back onto the screen if growing would push it past an edge.
+Click the bookshelf button at the top, or press **L**. Each view keeps its own window size. The window grows to fit, and moves back onto the screen if growing would push it past an edge.
 
 - **Look** steps through Shelf, Spines and Stacks (right-click to go back). Stacks lays the cases flat, one pile per letter (or decade).
 - **Sort** orders the albums by artist, album, year or recently added, with letter (or decade) dividers. The same menu reverses the order, turns on **Row per letter** (Shelf and Spines start each letter on a new row), and chooses whether CDs, cassettes and records get their own shelves.
@@ -95,7 +95,7 @@ The pill in the bottom-right corner of the shelves zooms the library in and out 
 
 #### Marking songs on the back
 
-In Case art > Songs, scroll over the picture to zoom in on small print and right-drag to move around it. **Full window** (or F11) makes the editor fill the app for a bigger picture. For titles printed at a slant or round a circle, set **Turn of the box** first, then drag the box along the title; picking a song that already has a box lets you turn that box. On the opened case those songs are clicked along their turned boxes.
+In Case art > Songs, scroll over the picture to zoom in on small print and right-drag to move around it. **Full window** (or F11) makes the editor fill the app for a bigger picture. For titles printed at a slant or round a circle, draw the box, then drag one of its corners to turn it (hold Shift for steps of 15°). Drag a side handle to resize it, or the inside to move it; **Straighten** undoes the turn. On the opened case those songs are clicked along their turned boxes.
 
 #### Dust and shrink-wrap
 
@@ -113,7 +113,7 @@ Albums you haven't listened to gather dust: a little after a week, more after th
 
 Each album can come on a **CD**, a **Cassette** or **Vinyl**. Pick one from **Comes on** when you right-click a case or in **Case art**. Every format is shown at its real size next to the others.
 
-- **On the shelves:** each format gets its own labelled shelves: CDs first, then cassettes, then records. Records stand in bins, one per letter. Scroll over a bin to flip through it. In Spines, records stand spine-out like on a record shelf, and the last cassette in a run leans on the one next to it. Stacks makes a separate pile for each format.
+- **On the shelves:** each format gets its own labelled shelves: CDs first, then cassettes, then records. Records stand in bins, one per letter. Shift + scroll over a bin to flip through it; the plain wheel scrolls the shelves. In Spines, records stand spine-out like on a record shelf, and the last cassette in a run leans on the one next to it. Stacks makes a separate pile for each format.
 - **Wear:** the more you play an album, the more it shows. Drag a CD sideways to turn it over and see scratches on its shiny side. Records get scuffs, dust and spindle marks on each side they're played on. A cassette's label yellows, smudges and starts to peel.
 - **Play counts:** the plain song list on the back shows how many times each song was played. **Song list** / **Back picture** on the back switches between that list and the printed picture. A song counts once half of it (or 4 minutes) has been heard.
 - **Old albums** from before 1983, when CDs came out, start as vinyl. **Comes on** still changes it.
