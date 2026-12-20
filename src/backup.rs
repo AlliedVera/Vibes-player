@@ -451,7 +451,7 @@ impl App {
                 }
             }
             ui.add_space(4.0);
-            ui.checkbox(&mut p.replace, "Use the backup's settings").on_hover_text("EQ, setlists and views. Off: only add its setlists and case art to yours.");
+            ui.checkbox(&mut p.replace, "Use the backup's settings").on_hover_text("EQ, playlists and views. Off: only add its playlists and case art to yours.");
             ui.add_space(4.0);
             let mut go = false;
             let mut cancel = false;

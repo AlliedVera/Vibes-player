@@ -110,6 +110,8 @@ pub struct Lib {
     pub booklet: Option<(usize, usize)>,
     /// booklet pages loaded so far, by album key and page; None for a PDF
     pub booklet_tex: HashMap<(String, usize), Option<TextureHandle>>,
+    /// the folders and files of the library, shown in place of the shelves when Some
+    pub explorer: Option<crate::explorer::Explorer>,
 }
 
 /// What the right-click menu on a case asked for.
@@ -127,7 +129,7 @@ pub enum MenuAct {
 fn album_menu(ui: &mut Ui, fmt: u8) -> Option<MenuAct> {
     let mut act = None;
     ui.set_min_width(170.0);
-    for (label, a) in [("Open case", MenuAct::Open), ("Play album", MenuAct::Play), ("Add to setlist", MenuAct::AddToSetlist)] {
+    for (label, a) in [("Open case", MenuAct::Open), ("Play album", MenuAct::Play), ("Add to playlist", MenuAct::AddToSetlist)] {
         if ui.button(label).clicked() {
             act = Some(a);
             ui.close();
@@ -726,6 +728,18 @@ pub(crate) fn text_on(bg: Color32) -> Color32 {
     if lum > 150.0 { Color32::from_gray(25) } else { Color32::from_gray(240) }
 }
 
+/// How wide a spine stands next to a CD `h` tall, for a case `dm` mm thick. Spines are drawn
+/// wider than life so their print can be read: a CD's by half again, a cassette's (already thick)
+/// by a quarter, and a record sleeve's, a few millimetres, kept at least 15 points.
+fn spine_w(h: f32, fmt: u8, dm: f32) -> f32 {
+    let real = h * dm / 125.0;
+    match fmt {
+        TAPE => real * 1.25,
+        VINYL => (h * 0.16 * dm / 10.4).max(15.0),
+        _ => real * 1.55,
+    }
+}
+
 /// A saved spine picture at its real proportions. Spines on the shelf are wider than real ones,
 /// so rather than squash the print, a column near each of its long edges is stretched out to
 /// the sides: spines are nearly always one plain colour across. `flat` lays it on its side, its
@@ -842,31 +856,87 @@ fn warp(p: &egui::Painter, tex: TextureId, f: &dyn Fn(f32, f32) -> Pos2, (u0, u1
 
 /// The open case's buttons, tucked into the bottom corners of the back picture: Play, Add and
 /// Case art on the left, Close on the right. A dark backing keeps them readable on any picture.
-fn case_back_buttons(ui: &mut Ui, insert: Rect, ai: usize, fade: f32, note: Option<&str>, take_out: &str, booklet: bool, two_rows: bool, switch: Option<&str>, act: &mut BackAct) {
+/// When the back is too narrow for them all, the album's buttons fold into one "Album" menu, and
+/// on a very narrow one the case's own buttons go in it too, so only Close stays out.
+fn case_back_buttons(ui: &mut Ui, insert: Rect, ai: usize, fade: f32, note: Option<&str>, take_out: &str, booklet: bool, switch: Option<&str>, act: &mut BackAct) {
     const M: f32 = 12.0; // in from the corner
     const H: f32 = 30.0;
+    const GAP: f32 = 16.0;
     let p = ui.painter().clone();
     let backing = |r: Rect| Shape::rect_filled(r.expand(4.0), H / 2.0 + 4.0, Color32::from_black_alpha((130.0 * fade) as u8));
 
-    // too narrow for one row: the album's buttons go over the case's own
-    let up = if two_rows { H + 10.0 } else { 0.0 };
-    let left = Rect::from_min_size(pos2(insert.left() + M, insert.bottom() - M - H - up), vec2(if two_rows { insert.width() - 2.0 * M } else { insert.width() * 0.7 }, H));
+    let sp = ui.spacing().item_spacing.x;
+    let row = |names: &[&str]| names.iter().map(|n| pill_w(ui, n)).sum::<f32>() + sp * names.len().saturating_sub(1) as f32;
+    let mut left = vec!["Play album", "Add to playlist", "Case art..."];
+    left.extend(switch);
+    let mut right = vec!["Close", take_out];
+    if booklet {
+        right.push("Booklet");
+    }
+    let avail = insert.width() - 2.0 * M;
+    let menu_w = pill_w(ui, "Album      ");
+    // 0: every button shown, 1: the album's in a menu, 2: the case's too
+    let fold = if row(&left) + GAP + row(&right) <= avail {
+        0
+    } else if menu_w + GAP + row(&right) <= avail {
+        1
+    } else {
+        2
+    };
+
+    let left_r = Rect::from_min_size(pos2(insert.left() + M, insert.bottom() - M - H), vec2(avail, H));
     let behind_left = p.add(Shape::Noop);
-    let mut c = ui.new_child(egui::UiBuilder::new().id_salt(("back_btns", ai)).max_rect(left).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    let mut c = ui.new_child(egui::UiBuilder::new().id_salt(("back_btns", ai)).max_rect(left_r).layout(egui::Layout::left_to_right(egui::Align::Center)));
     c.set_opacity(fade);
-    if glass_button(&mut c, "Play album", true).clicked() {
-        act.play = Some(0);
-    }
-    if glass_button(&mut c, "Add to setlist", false).clicked() {
-        act.add_album = true;
-    }
-    if glass_button(&mut c, "Case art...", false).on_hover_text("Front, spine and back pictures for this case, and where its songs are printed").clicked() {
-        act.art = true;
-    }
-    if let Some(s) = switch {
-        if glass_button(&mut c, s, false).on_hover_text("Switch between the back's picture and its song list, with how often each song was played").clicked() {
-            act.switch = true;
+    if fold == 0 {
+        if glass_button(&mut c, "Play album", true).clicked() {
+            act.play = Some(0);
         }
+        if glass_button(&mut c, "Add to playlist", false).clicked() {
+            act.add_album = true;
+        }
+        if glass_button(&mut c, "Case art...", false).on_hover_text("Front, spine and back pictures for this case, and where its songs are printed").clicked() {
+            act.art = true;
+        }
+        if let Some(s) = switch {
+            if glass_button(&mut c, s, false).on_hover_text("Switch between the back's picture and its song list, with how often each song was played").clicked() {
+                act.switch = true;
+            }
+        }
+    } else {
+        let m = glass_menu(&mut c, "Album", false).on_hover_text("Play, add to the playlist, case art");
+        egui::Popup::menu(&m).show(|ui| {
+            ui.set_min_width(170.0);
+            if ui.button("Play album").clicked() {
+                act.play = Some(0);
+                ui.close();
+            }
+            if ui.button("Add to playlist").clicked() {
+                act.add_album = true;
+                ui.close();
+            }
+            if ui.button("Case art...").clicked() {
+                act.art = true;
+                ui.close();
+            }
+            if let Some(s) = switch {
+                if ui.button(s).clicked() {
+                    act.switch = true;
+                    ui.close();
+                }
+            }
+            if fold == 2 {
+                ui.separator();
+                if ui.button(take_out).clicked() {
+                    act.take_out = true;
+                    ui.close();
+                }
+                if booklet && ui.button("Booklet").clicked() {
+                    act.booklet = true;
+                    ui.close();
+                }
+            }
+        });
     }
     let used = c.min_rect();
     p.set(behind_left, backing(used));
@@ -877,29 +947,29 @@ fn case_back_buttons(ui: &mut Ui, insert: Rect, ai: usize, fade: f32, note: Opti
         p.galley(at, g, Color32::WHITE);
     }
 
-    let right = Rect::from_min_max(pos2(insert.right() - M - 360.0, insert.bottom() - M - H), pos2(insert.right() - M, insert.bottom() - M));
+    let right_r = Rect::from_min_max(pos2(insert.left() + M, insert.bottom() - M - H), pos2(insert.right() - M, insert.bottom() - M));
     let behind_right = p.add(Shape::Noop);
-    let mut c = ui.new_child(egui::UiBuilder::new().id_salt(("back_close", ai)).max_rect(right).layout(egui::Layout::right_to_left(egui::Align::Center)));
+    let mut c = ui.new_child(egui::UiBuilder::new().id_salt(("back_close", ai)).max_rect(right_r).layout(egui::Layout::right_to_left(egui::Align::Center)));
     c.set_opacity(fade);
     if glass_button(&mut c, "Close", false).on_hover_text("Esc").clicked() {
         act.close = true;
     }
-    if glass_button(&mut c, take_out, false).on_hover_text("Open it up and take out what's inside").clicked() {
-        act.take_out = true;
-    }
-    if booklet && glass_button(&mut c, "Booklet", false).clicked() {
-        act.booklet = true;
+    if fold < 2 {
+        if glass_button(&mut c, take_out, false).on_hover_text("Open it up and take out what's inside").clicked() {
+            act.take_out = true;
+        }
+        if booklet && glass_button(&mut c, "Booklet", false).clicked() {
+            act.booklet = true;
+        }
     }
     p.set(behind_right, backing(c.min_rect()));
 }
 
-/// Whether the buttons of a case's back go under it (its back is too narrow for them), and if so
-/// whether in two rows (the room it stands in is too narrow for one).
-fn buttons_under(insert: Rect, room: Rect) -> (bool, bool) {
-    let under = insert.width() < 600.0;
-    (under, under && room.width() - 16.0 < 600.0)
+/// Whether the buttons of a case's back go under it: only when the back is too narrow even for
+/// the folded "Album" menu and Close.
+fn buttons_under(insert: Rect, _room: Rect) -> (bool, bool) {
+    (insert.width() < 150.0, false)
 }
-
 // ------------------------------------------------------------------ shelf layout
 
 enum Slot {
@@ -1162,7 +1232,7 @@ impl App {
             self.lib.order = order;
         }
         if self.cfg.playlists.is_empty() {
-            self.cfg.playlists.push(Playlist { name: "Setlist 1".into(), tracks: vec![] });
+            self.cfg.playlists.push(Playlist { name: "Playlist 1".into(), tracks: vec![] });
         }
         self.cfg.playlist = self.cfg.playlist.min(self.cfg.playlists.len() - 1);
     }
@@ -1233,9 +1303,7 @@ impl App {
             let (wm, hm, dm) = media::dims(fmt, self.records_of(ai));
             let th = (h * hm / 125.0).min(max_rec);
             let s = if spines {
-                // spines are drawn wider than life, all by the same amount; a sleeve's is so thin
-                // it is kept wide enough to read
-                let w = (h * 0.16 * dm / 10.4).max(if fmt == VINYL { 15.0 } else { 0.0 });
+                let w = spine_w(h, fmt, dm);
                 if fmt == TAPE {
                     let width = w * TAPE_LEAN.cos() + th * TAPE_LEAN.sin();
                     Stand { slot: Slot::Album(ai), size: vec2(width, th), advance: width + gap, lean: TAPE_LEAN }
@@ -1252,7 +1320,7 @@ impl App {
         for i in 0..out.len() {
             if out[i].1 && out[i].0.lean > 0.0 && out.get(i + 1).is_some_and(|n| n.1) {
                 let s = &mut out[i].0;
-                let w = h * 0.16 * 17.0 / 10.4;
+                let w = spine_w(h, TAPE, 17.0);
                 s.size.x = w;
                 s.advance = w + gap;
                 s.lean = 0.0;
@@ -1410,6 +1478,7 @@ impl App {
         let mut child = ui.new_child(egui::UiBuilder::new().id_salt("lib_content").max_rect(content));
         child.set_clip_rect(content);
         match self.cfg.lib_mode {
+            _ if self.lib.explorer.is_some() => self.explorer_view(&mut child, ctx, content),
             2 => self.shelf_view(&mut child, ctx, content, 2),
             1 => self.shelf_view(&mut child, ctx, content, 1),
             _ => self.shelf_view(&mut child, ctx, content, 0),
@@ -1437,108 +1506,193 @@ impl App {
         }
     }
 
+    /// The library's top bar. It stays one row: the look and what is shown are buttons that step
+    /// through their choices, the sorting is one menu, and when the window is too narrow for all
+    /// of them they fold into one "View" menu.
     fn library_header(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let names = ["All", "CDs", "Cassettes", "Records"];
+        let exploring = self.lib.explorer.is_some();
+        let look_l = format!("Look: {}", MODES[self.cfg.lib_mode.min(2) as usize]);
+        let sort_l = format!("Sort: {}", SORTS[self.cfg.lib_sort as usize]);
+        let show_l = format!("Show: {}", names[self.cfg.lib_format.min(3) as usize]);
+        let update = self.updater.available().map(String::from);
+        let found = self.albums.iter().filter(|a| self.cfg.meta_found.contains_key(&a.key)).count();
+        let n = self.cfg.playlists.get(self.cfg.playlist).map(|p| p.tracks.len()).unwrap_or(0);
+        let list_l = if n > 0 { format!("Playlist ({n})") } else { "Playlist".into() };
+
+        // what each part takes
+        let sp = ui.spacing().item_spacing.x;
+        let w = |ui: &Ui, s: &[&str]| s.iter().map(|x| pill_w(ui, x) + sp).sum::<f32>();
+        let mut right: Vec<String> = vec![list_l.clone()];
+        right.extend(update.as_ref().map(|v| format!("Update {v}")));
+        if found > 0 {
+            right.push(format!("Found online ({found})"));
+        }
+        let right_w = w(ui, &right.iter().map(String::as_str).collect::<Vec<_>>());
+        let title_w = ui.painter().layout_no_wrap("Library".into(), FontId::proportional(18.0), Color32::WHITE).size().x + sp + 8.0;
+        let start_w = 34.0 + sp + title_w;
+        let view_w = w(ui, &[&look_l, &format!("{sort_l}      "), &show_l]) + 8.0;
+        let menu_w = pill_w(ui, "View      ") + sp + 8.0;
+        let explore_w = pill_w(ui, "Explorer") + sp;
+        let room = ui.available_width() - right_w - 12.0;
+        // 0: all out, 1: look, sort and show in one menu, 2: no title either
+        let fold = if start_w + view_w + explore_w <= room {
+            0
+        } else if start_w + menu_w + explore_w <= room {
+            1
+        } else {
+            2
+        };
+
         ui.horizontal(|ui| {
-            // the Setlist button keeps its place on the right; the rest wrap onto a second row when narrow
-            let left_w = (ui.available_width() - 118.0).max(160.0);
-            ui.allocate_ui_with_layout(vec2(left_w, 0.0), egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true), |ui| {
             if icon_button(ui, Icon::ViewFlow, false, false).on_hover_text("Back to the player (L)").clicked() {
                 let v = self.cfg.last_full;
                 self.set_view(ctx, v);
             }
-            ui.label(egui::RichText::new("Library").size(18.0).strong().color(Color32::WHITE));
-            ui.add_space(8.0);
-            for (i, m) in MODES.iter().enumerate() {
-                if glass_button(ui, m, self.cfg.lib_mode == i as u8).clicked() {
-                    self.cfg.lib_mode = i as u8;
+            if fold < 2 {
+                ui.label(egui::RichText::new("Library").size(18.0).strong().color(Color32::WHITE));
+                ui.add_space(8.0);
+            }
+            if fold == 0 {
+                // a click steps to the next look, a right-click back
+                let look = glass_button(ui, &look_l, false).on_hover_text("Shelf, spines or stacks: click for the next, right-click for the one before");
+                if look.clicked() || look.secondary_clicked() {
+                    // out of the explorer it goes back to the look it left
+                    if !exploring {
+                        let step = if look.clicked() { 1 } else { 2 };
+                        self.cfg.lib_mode = (self.cfg.lib_mode.min(2) + step) % 3;
+                    }
                     self.lib.open = None;
+                    self.lib.explorer = None;
                 }
-            }
-            ui.add_space(8.0);
-            let sort = glass_button(ui, &format!("Sort: {}", SORTS[self.cfg.lib_sort as usize]), false);
-            egui::Popup::menu(&sort).show(|ui| {
-                ui.set_min_width(150.0);
-                for (i, s) in SORTS.iter().enumerate() {
-                    if ui.selectable_label(self.cfg.lib_sort == i as u8, *s).clicked() {
-                        self.cfg.lib_sort = i as u8;
-                        // newest first is what people expect from "recently added"
-                        self.cfg.lib_desc = false;
-                        ui.close();
+                let sort = glass_menu(ui, &sort_l, false).on_hover_text("How the albums are ordered");
+                egui::Popup::menu(&sort).show(|ui| {
+                    ui.set_min_width(230.0);
+                    self.sort_choices(ui);
+                });
+                let show = glass_button(ui, &show_l, self.cfg.lib_format > 0).on_hover_text("All, CDs, cassettes or records: click for the next, right-click for the one before");
+                if show.clicked() || show.secondary_clicked() {
+                    let step = if show.clicked() { 1 } else { 3 };
+                    self.cfg.lib_format = (self.cfg.lib_format.min(3) + step) % 4;
+                    self.lib.open = None;
+                    self.lib.explorer = None;
+                }
+                ui.add_space(8.0);
+            } else {
+                let m = glass_menu(ui, "View", self.cfg.lib_format > 0).on_hover_text("How the albums are shown and sorted");
+                egui::Popup::menu(&m).show(|ui| {
+                    ui.set_min_width(230.0);
+                    ui.label(egui::RichText::new("Look").small().color(DIM));
+                    for (i, md) in MODES.iter().enumerate() {
+                        if ui.selectable_label(!exploring && self.cfg.lib_mode == i as u8, *md).clicked() {
+                            self.cfg.lib_mode = i as u8;
+                            self.lib.open = None;
+                            self.lib.explorer = None;
+                        }
                     }
-                }
-            });
-            let dir = match (self.cfg.lib_sort, self.cfg.lib_desc) {
-                (2, false) => "Oldest first",
-                (2, true) => "Newest first",
-                (3, false) => "Newest first",
-                (3, true) => "Oldest first",
-                (_, false) => "A to Z",
-                (_, true) => "Z to A",
-            };
-            if glass_button(ui, dir, false).on_hover_text("Reverse the order").clicked() {
-                self.cfg.lib_desc = !self.cfg.lib_desc;
-            }
-            // shelf and spines can start each group on a row of its own (stacks always group)
-            if self.cfg.lib_mode != 2 && self.cfg.lib_sort != 3 {
-                let what = if self.cfg.lib_sort == 2 { "Row per decade" } else { "Row per letter" };
-                if glass_button(ui, what, self.cfg.lib_rows).on_hover_text("Start each group on a new row").clicked() {
-                    self.cfg.lib_rows = !self.cfg.lib_rows;
-                }
-            }
-            // which formats to show, and how
-            let counts = [CD, TAPE, VINYL].map(|f| (0..self.albums.len()).filter(|&a| self.fmt_of(a) == f).count());
-            let names = ["All", "CDs", "Cassettes", "Records"];
-            let show = glass_button(ui, &format!("Show: {}", names[self.cfg.lib_format.min(3) as usize]), self.cfg.lib_format > 0);
-            egui::Popup::menu(&show).show(|ui| {
-                ui.set_min_width(210.0);
-                for (i, name) in names.iter().enumerate() {
-                    let n = if i == 0 { self.albums.len() } else { counts[i - 1] };
-                    if ui.selectable_label(self.cfg.lib_format == i as u8, format!("{name}   ({n})")).clicked() {
-                        self.cfg.lib_format = i as u8;
-                        self.lib.open = None;
-                        ui.close();
-                    }
-                }
-                if self.cfg.lib_format == 0 {
                     ui.separator();
-                    if ui.selectable_label(!self.cfg.lib_mix, "Each on shelves of its own").clicked() {
-                        self.cfg.lib_mix = false;
-                        ui.close();
-                    }
-                    if ui.selectable_label(self.cfg.lib_mix, "All together, records behind the CDs").clicked() {
-                        self.cfg.lib_mix = true;
-                        ui.close();
-                    }
-                }
-            });
-            });
+                    self.sort_choices(ui);
+                    ui.separator();
+                    ui.label(egui::RichText::new("Show").small().color(DIM));
+                    self.show_choices(ui);
+                });
+                ui.add_space(8.0);
+            }
+            if glass_button(ui, "Explorer", exploring).on_hover_text("The library's folders and files, and tidying them up").clicked() {
+                self.toggle_explorer();
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(v) = self.updater.available().map(String::from) {
+                if let Some(v) = &update {
                     if glass_button(ui, &format!("Update {v}"), true).on_hover_text("A newer Vibes is out: download it and restart").clicked() {
                         self.updater.install(ctx);
                     }
                 }
-                let found = self.albums.iter().filter(|a| self.cfg.meta_found.contains_key(&a.key)).count();
-                if found > 0 {
-                    if glass_button(ui, &format!("Found online ({found})"), false).on_hover_text("Details found for albums that were missing some: look at them one by one").clicked() {
-                        if let Some(ai) = self.suggested_album() {
-                            self.open_lookup(ctx, ai);
-                        }
+                if found > 0 && glass_button(ui, &format!("Found online ({found})"), false).on_hover_text("Details found for albums that were missing some: look at them one by one").clicked() {
+                    if let Some(ai) = self.suggested_album() {
+                        self.open_lookup(ctx, ai);
                     }
                 }
-                let n = self.cfg.playlists.get(self.cfg.playlist).map(|p| p.tracks.len()).unwrap_or(0);
-                let label = if n > 0 { format!("Setlist ({n})") } else { "Setlist".into() };
-                if glass_button(ui, &label, self.cfg.setlist_open).on_hover_text("Show / hide the setlist").clicked() {
+                if glass_button(ui, &list_l, self.cfg.setlist_open).on_hover_text("Show / hide the playlist").clicked() {
                     self.cfg.setlist_open = !self.cfg.setlist_open;
                 }
                 let shown = if self.cfg.lib_format > 0 { format!("{} of {} albums", self.lib.order.len(), self.albums.len()) } else { format!("{} albums", self.albums.len()) };
                 // left out when the window is too narrow for it next to the buttons
-                let w = ui.painter().layout_no_wrap(shown.clone(), egui::TextStyle::Body.resolve(ui.style()), DIM).size().x;
-                if ui.available_width() > w + 12.0 {
+                let tw = ui.painter().layout_no_wrap(shown.clone(), egui::TextStyle::Body.resolve(ui.style()), DIM).size().x;
+                if ui.available_width() > tw + 12.0 {
                     ui.label(egui::RichText::new(shown).color(DIM));
                 }
             });
         });
+    }
+
+    /// Into the folder view and back out to the shelves.
+    pub(super) fn toggle_explorer(&mut self) {
+        self.lib.open = None;
+        self.lib.explorer = match self.lib.explorer {
+            Some(_) => None,
+            None => Some(crate::explorer::Explorer::new(&self.enabled_folders())),
+        };
+    }
+
+    /// The sort menu: what to sort by, which way, a row per letter or decade, and how the
+    /// formats share the shelves.
+    fn sort_choices(&mut self, ui: &mut Ui) {
+        ui.label(egui::RichText::new("Sort by").small().color(DIM));
+        for (i, s) in SORTS.iter().enumerate() {
+            if ui.selectable_label(self.cfg.lib_sort == i as u8, *s).clicked() {
+                self.cfg.lib_sort = i as u8;
+                // newest first is what people expect from "recently added"
+                self.cfg.lib_desc = false;
+            }
+        }
+        ui.separator();
+        let dir = match (self.cfg.lib_sort, self.cfg.lib_desc) {
+            (2, false) => "Oldest first",
+            (2, true) => "Newest first",
+            (3, false) => "Newest first",
+            (3, true) => "Oldest first",
+            (_, false) => "A to Z",
+            (_, true) => "Z to A",
+        };
+        let other = match (self.cfg.lib_sort, self.cfg.lib_desc) {
+            (2, false) | (3, true) => "Newest first",
+            (2, true) | (3, false) => "Oldest first",
+            (_, false) => "Z to A",
+            (_, true) => "A to Z",
+        };
+        ui.label(egui::RichText::new("Order").small().color(DIM));
+        let _ = ui.selectable_label(true, dir);
+        if ui.selectable_label(false, other).clicked() {
+            self.cfg.lib_desc = !self.cfg.lib_desc;
+        }
+        // shelf and spines can start each group on a row of its own (stacks always group)
+        if self.cfg.lib_mode != 2 && self.cfg.lib_sort != 3 {
+            ui.checkbox(&mut self.cfg.lib_rows, if self.cfg.lib_sort == 2 { "Row per decade" } else { "Row per letter" });
+        }
+        if self.cfg.lib_format == 0 {
+            ui.separator();
+            ui.label(egui::RichText::new("CDs, cassettes and records").small().color(DIM));
+            if ui.selectable_label(!self.cfg.lib_mix, "Each on shelves of its own").clicked() {
+                self.cfg.lib_mix = false;
+            }
+            if ui.selectable_label(self.cfg.lib_mix, "All together, records behind the CDs").clicked() {
+                self.cfg.lib_mix = true;
+            }
+        }
+    }
+
+    fn show_choices(&mut self, ui: &mut Ui) {
+        let names = ["All", "CDs", "Cassettes", "Records"];
+        let counts = [CD, TAPE, VINYL].map(|f| (0..self.albums.len()).filter(|&a| self.fmt_of(a) == f).count());
+        for (i, name) in names.iter().enumerate() {
+            let n = if i == 0 { self.albums.len() } else { counts[i - 1] };
+            if ui.selectable_label(self.cfg.lib_format == i as u8, format!("{name}   ({n})")).clicked() {
+                self.cfg.lib_format = i as u8;
+                self.lib.open = None;
+                self.lib.explorer = None;
+                ui.close();
+            }
+        }
     }
 
     // ---- shelf and spines --------------------------------------------------
@@ -1953,7 +2107,7 @@ impl App {
             } else if self.cfg.folders.is_empty() {
                 // a new copy of Vibes: carry on from an earlier one's data folder
                 c.add_space(6.0);
-                if glass_button(&mut c, "Use data from an earlier Vibes...", false).on_hover_text("Settings, EQ, setlists and case art, from its data folder").clicked() {
+                if glass_button(&mut c, "Use data from an earlier Vibes...", false).on_hover_text("Settings, EQ, playlists and case art, from its data folder").clicked() {
                     self.use_earlier_data(ui.ctx());
                 }
                 if !self.data_msg().is_empty() {
@@ -2166,7 +2320,7 @@ impl App {
             _ => "Open it",
         };
         let booklet = self.has_booklet(ai);
-        case_back_buttons(ui, host, ai, fade, note, take_out, booklet, two_rows, switch, &mut act);
+        case_back_buttons(ui, host, ai, fade, note, take_out, booklet, switch, &mut act);
         if act.switch {
             if list {
                 self.cfg.case_back_list.retain(|k| *k != key);
@@ -2264,7 +2418,7 @@ impl App {
                     if resp.drag_started() {
                         act.drag = Some(ti);
                     }
-                    resp.on_hover_text("Click to play, drag onto the setlist");
+                    resp.on_hover_text("Click to play, drag onto the playlist");
                 }
             });
         });
@@ -2339,7 +2493,7 @@ impl App {
             if resp.drag_started() {
                 act.drag = ids.get(n).copied();
             }
-            resp.on_hover_text(format!("Play {}  ·  drag onto the setlist", info.songs[n].1));
+            resp.on_hover_text(format!("Play {}  ·  drag onto the playlist", info.songs[n].1));
         }
     }
 
@@ -2369,7 +2523,7 @@ impl App {
             if resp.drag_started() {
                 act.drag = Some(ti);
             }
-            resp.on_hover_text(format!("Play {}  ·  drag onto the setlist", s.title));
+            resp.on_hover_text(format!("Play {}  ·  drag onto the playlist", s.title));
         }
     }
     // ---- what is inside -----------------------------------------------------
@@ -2841,7 +2995,14 @@ impl App {
         let mut body = ui.new_child(egui::UiBuilder::new().max_rect(inner));
         let ui = &mut body;
 
-        // which setlist
+        // lists made before setlists were called playlists
+        for pl in &mut self.cfg.playlists {
+            if let Some(n) = pl.name.strip_prefix("Setlist ").filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+                pl.name = format!("Playlist {n}");
+            }
+        }
+
+        // which playlist
         let mut new_list = false;
         let mut delete = false;
         let mut clear = false;
@@ -2857,8 +3018,17 @@ impl App {
                     self.lib.renaming = None;
                 }
             } else {
-                let cur = self.cfg.playlists[self.cfg.playlist].name.clone();
-                let pick = glass_button(ui, &format!("{cur}      "), false).on_hover_text("Switch setlist");
+                let full = self.cfg.playlists[self.cfg.playlist].name.clone();
+                // shortened to leave room for the buttons beside it
+                let sp = ui.spacing().item_spacing.x;
+                let room = inner.width() - pill_w(ui, "+") - pill_w(ui, "...") - pill_w(ui, "  ") - 4.0 * sp;
+                let mut cur = full.clone();
+                let mut keep = full.chars().count();
+                while pill_w(ui, &format!("{cur}      ")) > room && keep > 1 {
+                    keep -= 1;
+                    cur = format!("{}…", full.chars().take(keep).collect::<String>().trim_end());
+                }
+                let pick = glass_button(ui, &format!("{cur}      "), false).on_hover_text(format!("{full}: switch playlist"));
                 let c = pick.rect.right_center() + vec2(-16.0, 0.0);
                 round_line(ui.painter(), vec![c + vec2(-4.0, -2.0), c + vec2(0.0, 2.0), c + vec2(4.0, -2.0)], 1.6, Color32::from_gray(220));
                 egui::Popup::menu(&pick).show(|ui| {
@@ -2873,10 +3043,17 @@ impl App {
                 });
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // fold the panel away, for room to work on the cases
+                let hide = glass_button(ui, "  ", false).on_hover_text("Hide the playlist");
+                let c = hide.rect.center();
+                round_line(ui.painter(), vec![c + vec2(-2.5, -5.0), c + vec2(2.5, 0.0), c + vec2(-2.5, 5.0)], 1.7, Color32::from_gray(220));
+                if hide.clicked() {
+                    self.cfg.setlist_open = false;
+                }
                 let more = glass_button(ui, "...", false);
                 egui::Popup::menu(&more).show(|ui| {
                     ui.set_min_width(140.0);
-                    if ui.button("New setlist").clicked() {
+                    if ui.button("New playlist").clicked() {
                         new_list = true;
                         ui.close();
                     }
@@ -2888,18 +3065,18 @@ impl App {
                         clear = true;
                         ui.close();
                     }
-                    if ui.button("Delete setlist").clicked() {
+                    if ui.button("Delete playlist").clicked() {
                         delete = true;
                         ui.close();
                     }
                 });
-                if glass_button(ui, "+", false).on_hover_text("New setlist").clicked() {
+                if glass_button(ui, "+", false).on_hover_text("New playlist").clicked() {
                     new_list = true;
                 }
             });
         });
         if new_list {
-            let name = format!("Setlist {}", self.cfg.playlists.len() + 1);
+            let name = format!("Playlist {}", self.cfg.playlists.len() + 1);
             self.cfg.playlists.push(Playlist { name: name.clone(), tracks: vec![] });
             self.cfg.playlist = self.cfg.playlists.len() - 1;
             self.lib.renaming = Some(name);
@@ -2910,7 +3087,7 @@ impl App {
         if delete {
             self.cfg.playlists.remove(self.cfg.playlist);
             if self.cfg.playlists.is_empty() {
-                self.cfg.playlists.push(Playlist { name: "Setlist 1".into(), tracks: vec![] });
+                self.cfg.playlists.push(Playlist { name: "Playlist 1".into(), tracks: vec![] });
             }
             self.cfg.playlist = self.cfg.playlist.min(self.cfg.playlists.len() - 1);
         }
@@ -3037,7 +3214,7 @@ impl App {
         // footer
         let foot = Rect::from_min_max(pos2(inner.left(), inner.bottom() - 32.0), inner.max);
         let mut fu = ui.new_child(egui::UiBuilder::new().max_rect(foot).layout(egui::Layout::left_to_right(egui::Align::Center)));
-        if glass_button(&mut fu, "Play setlist", !list.is_empty()).clicked() {
+        if glass_button(&mut fu, "Play playlist", !list.is_empty()).clicked() {
             play = Some(0);
         }
         if glass_button(&mut fu, "Shuffle", false).clicked() && !list.is_empty() {

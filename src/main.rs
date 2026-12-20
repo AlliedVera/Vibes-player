@@ -6,6 +6,7 @@ mod backup;
 mod booklet;
 mod case_skin;
 mod stats;
+mod cue;
 mod net;
 mod lookup;
 mod update;
@@ -22,6 +23,9 @@ mod loudness;
 mod media;
 mod search;
 mod shelf;
+mod explorer;
+mod split;
+mod tidy;
 mod tray;
 mod spectrum;
 #[cfg(windows)]
@@ -150,6 +154,9 @@ struct Config {
     /// look for a newer Vibes on GitHub when starting, at most once a day
     update_check: bool,
     update_last: u64,
+    /// Explorer > Tidy up: the user's own folder and file name patterns (tidy::TOKENS)
+    tidy_folder: String,
+    tidy_file: String,
     eq2_default: eq::Curve,
     eq2_tracks: HashMap<String, eq::Curve>, // key = file path
     eq2_albums: HashMap<String, eq::Curve>, // key = album_key
@@ -172,7 +179,7 @@ impl Default for Config {
                 folders.push(Source { path: m, enabled: true });
             }
         }
-        Self { folders, volume: 0.8, on_top: false, show_list: true, repeat: 0, last_album: String::new(), view: 0, last_full: 0, normal_size: [345.0, 525.0], mini_size: [250.0, 250.0], balance: false, balance_target: None, eq_on: true, lib_mode: 0, lib_sort: 0, lib_desc: false, lib_rows: false, lib_format: 0, lib_mix: false, tray: false, lib_size: [1180.0, 780.0], setlist_open: false, playlists: vec![], playlist: 0, case_art: HashMap::new(), case_spots: HashMap::new(), case_back_list: vec![], case_gen: HashMap::new(), case_format: HashMap::new(), booklets: HashMap::new(), plays: HashMap::new(), played_secs: 0.0, listen_since: 0, stats_top: 5, stats_kind: 0, meta_auto: 1, meta_checked: HashMap::new(), meta_found: HashMap::new(), mb_release: HashMap::new(), update_check: true, update_last: 0, eq_default: [0.0; 12], eq_tracks: HashMap::new(), eq_albums: HashMap::new(), eq2_default: eq::Curve::default(), eq2_tracks: HashMap::new(), eq2_albums: HashMap::new() }
+        Self { folders, volume: 0.8, on_top: false, show_list: true, repeat: 0, last_album: String::new(), view: 0, last_full: 0, normal_size: [345.0, 525.0], mini_size: [250.0, 250.0], balance: false, balance_target: None, eq_on: true, lib_mode: 0, lib_sort: 0, lib_desc: false, lib_rows: false, lib_format: 0, lib_mix: false, tray: false, lib_size: [1180.0, 780.0], setlist_open: false, playlists: vec![], playlist: 0, case_art: HashMap::new(), case_spots: HashMap::new(), case_back_list: vec![], case_gen: HashMap::new(), case_format: HashMap::new(), booklets: HashMap::new(), plays: HashMap::new(), played_secs: 0.0, listen_since: 0, stats_top: 5, stats_kind: 0, meta_auto: 1, meta_checked: HashMap::new(), meta_found: HashMap::new(), mb_release: HashMap::new(), update_check: true, update_last: 0, eq_default: [0.0; 12], eq_tracks: HashMap::new(), eq_albums: HashMap::new(), eq2_default: eq::Curve::default(), eq2_tracks: HashMap::new(), eq2_albums: HashMap::new(), tidy_folder: tidy::DEFAULT_FOLDER.into(), tidy_file: tidy::DEFAULT_FILE.into() }
     }
 }
 
@@ -206,6 +213,10 @@ fn portable_dir() -> Option<PathBuf> {
     let name = exe.file_stem()?.to_string_lossy().to_lowercase();
     name.contains("portable").then(|| exe.with_file_name("Vibes-data"))
 }
+
+/// The smallest the player window goes: just the cover. The library needs room for its shelves.
+const PLAYER_MIN: egui::Vec2 = vec2(150.0, 150.0);
+const LIBRARY_MIN: egui::Vec2 = vec2(640.0, 480.0);
 
 fn cache_path() -> Option<PathBuf> {
     data::data_dir().map(|d| d.join("library.json"))
@@ -590,8 +601,19 @@ impl App {
             let [w, h] = app.cfg.mini_size;
             cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(w, h)));
         }
+        // starting in the library: its own smallest size (switching views sets it otherwise)
+        if app.cfg.view == 3 {
+            cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(LIBRARY_MIN));
+        }
         if app.cfg.on_top {
             cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+        }
+        // for trying things out: VIBES_MUSIC=folder is the only music folder (use with VIBES_PROFILE)
+        if let Ok(m) = std::env::var("VIBES_MUSIC") {
+            let m = PathBuf::from(m);
+            app.cfg.folders = vec![Source { path: m.clone(), enabled: true }];
+            app.tracks.retain(|t| t.path.starts_with(&m));
+            app.rebuild(None);
         }
         app.start_scan(&cc.egui_ctx);
         app
@@ -615,6 +637,7 @@ impl App {
     /// Rebuild albums + filtered view, trying to stay on `keep` album.
     fn rebuild(&mut self, keep: Option<String>) {
         let keep = keep.or_else(|| self.current_album_key());
+        self.tracks.iter_mut().for_each(library::fill_disc);
         self.albums = build_albums(&self.tracks);
         self.lib.dirty = true;
         self.view = (0..self.albums.len()).collect();
@@ -1132,7 +1155,7 @@ impl App {
                 let v = if self.cfg.view == 0 { 1 } else { 0 };
                 self.set_view(&ctx, v);
             }
-            if icon_button(ui, Icon::Library, false, false).on_hover_text("Library and setlists (L)").clicked() {
+            if icon_button(ui, Icon::Library, false, false).on_hover_text("Library and playlists (L)").clicked() {
                 self.set_view(&ctx, 3);
             }
             // right-aligned group: gear is always the right-most button
@@ -1154,6 +1177,10 @@ impl App {
                     }
                     if ui.button("Equalizer...").clicked() {
                         self.eq_open = true;
+                        ui.close();
+                    }
+                    if ui.button("Library explorer...").on_hover_text("The music folders and files, and tidying them up").clicked() {
+                        self.open_explorer(&ctx);
                         ui.close();
                     }
                     let mut bal = self.cfg.balance;
@@ -1648,12 +1675,13 @@ impl App {
                 3 => self.backup_page(ui),
                 4 => self.stats_page(ui),
                 _ => {
-                    ui.label(egui::RichText::new("Vibes").strong());
+                    ui.label(egui::RichText::new("Vibes").size(17.0).strong());
                     ui.label(egui::RichText::new("A tiny music player.").color(DIM));
-                    ui.add_space(6.0);
-                    ui.label(egui::RichText::new("Space  play / pause\nLeft / Right  browse albums\nEnter  play album\nUp / Down  volume").color(DIM));
-                    ui.add_space(10.0);
+                    ui.add_space(8.0);
                     self.update_section(ui, ctx);
+                    ui.add_space(12.0);
+                    ui.label(egui::RichText::new("Keys").strong());
+                    ui.label(egui::RichText::new("Space  play / pause\nLeft / Right  browse albums\nEnter  play album\nUp / Down  volume").color(DIM));
                 }
             });
         });
@@ -2004,6 +2032,19 @@ fn glass_button(ui: &mut Ui, text: &str, active: bool) -> Response {
     resp
 }
 
+/// How wide `glass_button` makes a button with this text.
+fn pill_w(ui: &Ui, text: &str) -> f32 {
+    ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(14.0), Color32::WHITE).size().x + 22.0
+}
+
+/// A glass button with a down arrow, for a menu that holds what doesn't fit.
+fn glass_menu(ui: &mut Ui, text: &str, active: bool) -> Response {
+    let r = glass_button(ui, &format!("{text}      "), active);
+    let c = r.rect.right_center() + vec2(-15.0, 0.0);
+    round_line(ui.painter(), vec![c + vec2(-4.0, -2.0), c + vec2(0.0, 2.0), c + vec2(4.0, -2.0)], 1.6, Color32::from_gray(225));
+    r
+}
+
 /// 8x8 average-colour image; stretched with linear filtering it makes a soft blurred backdrop.
 fn ambient_image(img: &egui::ColorImage) -> egui::ColorImage {
     const N: usize = 8;
@@ -2246,11 +2287,11 @@ impl App {
             3 if from != 3 => {
                 self.show_settings = false;
                 self.eq_open = false;
-                ctx.send_viewport_cmd(C::MinInnerSize(vec2(720.0, 520.0)));
-                ctx.send_viewport_cmd(C::InnerSize(vec2(self.cfg.lib_size[0], self.cfg.lib_size[1])));
+                ctx.send_viewport_cmd(C::MinInnerSize(LIBRARY_MIN));
+                ctx.send_viewport_cmd(C::InnerSize(vec2(self.cfg.lib_size[0], self.cfg.lib_size[1]).max(LIBRARY_MIN)));
             }
             0 | 1 if from >= 2 => {
-                ctx.send_viewport_cmd(C::MinInnerSize(vec2(300.0, 280.0)));
+                ctx.send_viewport_cmd(C::MinInnerSize(PLAYER_MIN));
                 ctx.send_viewport_cmd(C::InnerSize(vec2(self.cfg.normal_size[0], self.cfg.normal_size[1])));
             }
             _ => {}
@@ -2311,14 +2352,20 @@ impl App {
         p.rect_filled(rect, 0.0, Color32::from_black_alpha(62));
     }
 
+    /// The cover with its controls over it. `docked`: drawn in a player window made very small,
+    /// which keeps its own title bar and size, so none of the mini window's own handling.
     fn mini_view(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        self.cover_view(ui, ctx, false);
+    }
+
+    fn cover_view(&mut self, ui: &mut Ui, ctx: &egui::Context, docked: bool) {
         let full = ui.max_rect();
         // remember the size once a switch to or start in mini mode has settled
         let now = ctx.input(|i| i.time);
-        if self.mini_since.is_none() {
+        if !docked && self.mini_since.is_none() {
             self.mini_since = Some(now);
         }
-        if self.mini_since.is_some_and(|s| now - s > 1.0) {
+        if !docked && self.mini_since.is_some_and(|s| now - s > 1.0) {
             let side = full.width().min(full.height());
             self.cfg.mini_size = [side, side];
             // dragging keeps it square; this catches anything else that changes the size
@@ -2329,7 +2376,7 @@ impl App {
         }
         let resp = ui.allocate_rect(full, Sense::click_and_drag());
         // borderless window: provide our own resize handles along the edges
-        let edge = ctx.pointer_hover_pos().and_then(|p| {
+        let edge = ctx.pointer_hover_pos().filter(|_| !docked).and_then(|p| {
             let g = 7.0;
             let (mut l, mut r, mut t, mut b) =
                 (p.x - full.left() < g, full.right() - p.x < g, p.y - full.top() < g, full.bottom() - p.y < g);
@@ -2365,7 +2412,7 @@ impl App {
             if ctx.input(|i| i.pointer.primary_pressed()) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(d));
             }
-        } else if resp.drag_started() {
+        } else if resp.drag_started() && !docked {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
         let n = self.view.len();
@@ -2437,7 +2484,7 @@ impl App {
                 let inset = 8.0 + corner * 0.25; // clear of the corner's resize grip
                 let r_close = Rect::from_min_size(pos2(rect.right() - inset - bs.x, rect.top() + inset), bs);
                 let r_exp = r_close.translate(vec2(-bs.x - 6.0, 0.0));
-                let r_vol = r_exp.translate(vec2(-bs.x - 6.0, 0.0));
+                let r_vol = if docked { r_close } else { r_exp.translate(vec2(-bs.x - 6.0, 0.0)) };
                 let vol_w = (side - 2.0 * inset).min(200.0);
                 let vol_bar = Rect::from_min_size(pos2(r_close.right() - vol_w, r_close.bottom() + 6.0), vec2(vol_w, 28.0));
                 // in a very small window the slider takes the place of the playback buttons
@@ -2472,11 +2519,14 @@ impl App {
                 if wheel != 0.0 {
                     self.user_volume((self.audio.volume + wheel / 1000.0).clamp(0.0, 1.0));
                 }
-                if icon_button_at(ui, r_exp, Icon::Expand, None, "m_exp").on_hover_text("Expand").clicked() && live {
-                    act = Some(3);
-                }
-                if icon_button_at(ui, r_close, Icon::Close, None, "m_close").on_hover_text("Close").clicked() && live {
-                    act = Some(4);
+                // a small player window has its own title bar: make it bigger to get the rest back
+                if !docked {
+                    if icon_button_at(ui, r_exp, Icon::Expand, None, "m_exp").on_hover_text("Expand").clicked() && live {
+                        act = Some(3);
+                    }
+                    if icon_button_at(ui, r_close, Icon::Close, None, "m_close").on_hover_text("Close").clicked() && live {
+                        act = Some(4);
+                    }
                 }
                 // title + thin seek bar along the bottom
                 let tx = rect.left() + 14.0;
@@ -2533,6 +2583,13 @@ impl App {
         }
         let mut menu: Option<u8> = None;
         resp.context_menu(|ui| {
+            if docked {
+                if ui.button("Settings").clicked() {
+                    self.show_settings = true;
+                    ui.close();
+                }
+                return;
+            }
             if ui.button("Expand window").clicked() {
                 menu = Some(3);
                 ui.close();
@@ -2564,15 +2621,15 @@ impl App {
         let first = !ctx.data(|d| d.get_temp::<bool>(egui::Id::new("dev_started")).unwrap_or(false));
         if first {
             ctx.data_mut(|d| d.insert_temp(egui::Id::new("dev_started"), true));
-            // VIBES_WIN=w,h: the window's size
-            if let Some((w, h)) = std::env::var("VIBES_WIN").ok().and_then(|s| s.split_once(',').and_then(|(w, h)| Some((w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?)))) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(w, h)));
-            }
             if std::env::var("VIBES_DEMO").is_ok() {
                 self.start_demo(ctx);
             }
             if let Some(v) = std::env::var("VIBES_VIEW").ok().and_then(|s| s.parse().ok()) {
                 self.set_view(ctx, v);
+            }
+            // VIBES_WIN=w,h: the window's size (after the view, which brings back its own size)
+            if let Some((w, h)) = std::env::var("VIBES_WIN").ok().and_then(|s| s.split_once(',').and_then(|(w, h)| Some((w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?)))) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(w, h)));
             }
             if let Some(m) = std::env::var("VIBES_LIB_MODE").ok().and_then(|s| s.parse().ok()) {
                 self.cfg.lib_mode = m;
@@ -2661,6 +2718,10 @@ impl App {
             if let (Ok(f), Ok(d)) = (std::env::var("VIBES_IMPORT"), std::env::var("VIBES_IMPORT_DEST")) {
                 self.dev_import(PathBuf::from(f), PathBuf::from(d));
             }
+            // VIBES_EXPLORER=folder: the library explorer, on that folder
+            if let Ok(at) = std::env::var("VIBES_EXPLORER") {
+                self.dev_explorer(ctx, &at);
+            }
             if std::env::var("VIBES_SETLIST").is_ok() {
                 // open the setlist, and give an empty one a few songs to look at
                 self.cfg.setlist_open = true;
@@ -2668,6 +2729,14 @@ impl App {
                     let songs: Vec<PathBuf> = self.albums.iter().take(2).flat_map(|a| a.tracks.iter().map(|&t| self.tracks[t].path.clone())).collect();
                     self.cfg.playlists = vec![shelf::Playlist { name: "Friday set".into(), tracks: songs }];
                 }
+            }
+        }
+        // VIBES_TIDY=choose|preview|apply|undo|split: once the library is read (see dev_tidy)
+        if let Ok(what) = std::env::var("VIBES_TIDY") {
+            let done = ctx.data(|d| d.get_temp::<bool>(egui::Id::new("dev_tidy")).unwrap_or(false));
+            if !done && self.scan.is_none() && !self.tracks.is_empty() {
+                ctx.data_mut(|d| d.insert_temp(egui::Id::new("dev_tidy"), true));
+                self.dev_tidy(ctx, &what);
             }
         }
         let Ok(path) = std::env::var("VIBES_SHOT") else { return };
@@ -2783,14 +2852,39 @@ impl eframe::App for App {
             egui::Panel::top("mac_titlebar").exact_size(MAC_INSET).frame(egui::Frame::new()).show_separator_line(false).show_inside(ui, |_| {});
         }
 
+        // A small player window shows less: just the cover at the smallest, then the controls, the
+        // top bar, the album's name and the song list come back one by one as it grows, fading in.
+        let win = ui.max_rect().size();
+        let fade_in = |at: f32, v: f32| ((v - at) / 40.0).clamp(0.0, 1.0);
+        let player = self.cfg.view != 3;
+        let busy = self.show_settings || self.eq_open;
+        if player && !busy && (win.x < 260.0 || win.y < 250.0) {
+            egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin::same(6))).show_inside(ui, |ui| {
+                self.cover_view(ui, &ctx, true);
+            });
+            self.editor_window(&ctx);
+            self.lookup_window(&ctx);
+            self.dev_hooks(&ctx);
+            return;
+        }
+        let controls_t = if player && !busy { fade_in(250.0, win.y) } else { 1.0 };
+        let top_t = if busy { 1.0 } else if win.x < 300.0 { 0.0 } else { fade_in(330.0, win.y) };
+        let cap_t = fade_in(380.0, win.y);
+        let list_t = fade_in(450.0, win.y);
+
         egui::Panel::bottom("controls")
             .frame(glass_frame(20))
             .show_separator_line(false)
             .show_inside(ui, |ui| {
+                ui.set_opacity(controls_t);
                 self.controls(ui, &ctx);
             });
 
         if self.cfg.view == 3 {
+            // a size saved before there was a minimum, or set some other way: grow to it
+            if (win.x < LIBRARY_MIN.x - 1.0 || win.y < LIBRARY_MIN.y - 1.0) && !ctx.input(|i| i.pointer.any_down()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(win.max(LIBRARY_MIN)));
+            }
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 6)))
                 .show_inside(ui, |ui| self.library_view(ui, &ctx));
@@ -2801,8 +2895,8 @@ impl eframe::App for App {
         }
 
         // the graph needs the height in a small window; the list comes back when the equaliser closes
-        let room = !self.eq_open || ui.max_rect().height() > 480.0;
-        if self.cfg.show_list && !self.show_settings && room {
+        let room = !self.eq_open || win.y > 480.0;
+        if self.cfg.show_list && !self.show_settings && room && list_t > 0.0 {
             let f = glass_frame(16).inner_margin(egui::Margin::symmetric(8, 4));
             egui::Panel::bottom("tracks")
                 .frame(f)
@@ -2811,10 +2905,10 @@ impl eframe::App for App {
                 .default_size(130.0)
                 .size_range(40.0..=600.0)
                 .show_inside(ui, |ui| {
+                    ui.set_opacity(list_t);
                     self.track_list(ui, &ctx);
                 });
         }
-
         let central = if self.show_settings {
             glass_frame(18)
         } else {
@@ -2825,7 +2919,12 @@ impl eframe::App for App {
                 self.settings_page(ui, &ctx);
                 return;
             }
-            self.top_bar(ui);
+            if top_t > 0.0 {
+                ui.scope(|ui| {
+                    ui.set_opacity(top_t);
+                    self.top_bar(ui);
+                });
+            }
             if self.eq_open {
                 glass_frame(16)
                     .inner_margin(egui::Margin::symmetric(8, 8))
@@ -2833,12 +2932,17 @@ impl eframe::App for App {
                     .show(ui, |ui| self.eq_panel(ui, &ctx));
                 return;
             }
-            let cap_h = 40.0;
+            let cap_h = if cap_t > 0.0 { 40.0 } else { 0.0 };
             let h = (ui.available_height() - cap_h).max(40.0);
             ui.allocate_ui(vec2(ui.available_width(), h), |ui| {
                 self.coverflow(ui, &ctx);
             });
-            self.album_caption(ui);
+            if cap_t > 0.0 {
+                ui.scope(|ui| {
+                    ui.set_opacity(cap_t);
+                    self.album_caption(ui);
+                });
+            }
         });
 
         self.editor_window(&ctx);
@@ -2866,7 +2970,7 @@ fn main() -> eframe::Result {
         .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default())
         .with_transparent(true)
         .with_inner_size([345.0, 525.0])
-        .with_min_inner_size([300.0, 280.0]);
+        .with_min_inner_size([PLAYER_MIN.x, PLAYER_MIN.y]);
     // macOS: let the backdrop run under a see-through title bar, like most Mac apps
     #[cfg(target_os = "macos")]
     let viewport = viewport.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);

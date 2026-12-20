@@ -114,7 +114,7 @@ fn spawn(ctx: egui::Context) -> (Sender<PathBuf>, Receiver<Reply>) {
     let (done, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         while let Ok(p) = jobs.recv() {
-            let mtime = std::fs::metadata(&p).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+            let mtime = std::fs::metadata(crate::cue::real_file(&p)).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
             let found = listen(&p);
             if done.send((p, mtime, found)).is_err() {
                 return;

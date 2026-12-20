@@ -291,15 +291,20 @@ impl App {
 
     /// Settings > About: the version and updates.
     pub(super) fn update_section(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        ui.label(egui::RichText::new(format!("Version {VERSION}")).color(Color32::from_gray(225)));
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Current version").color(DIM));
+            ui.label(egui::RichText::new(VERSION).size(15.0).strong().color(Color32::from_gray(235)));
+        });
         ui.add_space(4.0);
         let k = kind();
         ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(!self.updater.busy(), egui::Button::new("Check for updates")).clicked() {
+            if ui.add_enabled(!self.updater.busy(), egui::Button::new("Check for updates").min_size(egui::vec2(0.0, 26.0))).clicked() {
                 self.updater.check(ctx);
             }
             match self.updater.state.clone() {
-                State::Idle => {}
+                State::Idle => {
+                    ui.label(egui::RichText::new("Not checked yet").color(DIM));
+                }
                 State::Checking => {
                     ui.spinner();
                     ui.label(egui::RichText::new("Checking...").color(DIM));

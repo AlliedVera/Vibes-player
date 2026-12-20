@@ -74,8 +74,44 @@ fn edit_type(tf: &lofty::file::TaggedFile) -> TagType {
     }
 }
 
-/// Read tags + duration without touching embedded pictures (fast).
+/// The songs of one file that a CUE sheet splits up, with the file's own tags filling what the
+/// sheet leaves out.
+pub fn cue_tracks(file: &Path, sheet: &crate::cue::Sheet) -> Vec<Track> {
+    let base = read_track(file);
+    let total = base.secs as f64;
+    let artist = if sheet.performer.is_empty() { base.album_artist.clone() } else { sheet.performer.clone() };
+    sheet
+        .songs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let end = sheet.songs.get(i + 1).map(|x| x.start).unwrap_or(total);
+            Track {
+                path: crate::cue::song_path(file, s.n),
+                title: if s.title.is_empty() { format!("Track {}", s.n) } else { s.title.clone() },
+                artist: if s.performer.is_empty() { artist.clone() } else { s.performer.clone() },
+                album: if sheet.title.is_empty() { base.album.clone() } else { sheet.title.clone() },
+                album_artist: if artist.is_empty() { base.artist.clone() } else { artist.clone() },
+                genre: if sheet.genre.is_empty() { base.genre.clone() } else { sheet.genre.clone() },
+                track: s.n,
+                disc: base.disc,
+                year: if sheet.year > 0 { sheet.year } else { base.year },
+                secs: (end - s.start).max(0.0).round() as u32,
+                mtime: base.mtime,
+                size: base.size,
+            }
+        })
+        .collect()
+}
+
+/// Read tags + duration without touching embedded pictures (fast). A song from a CUE sheet
+/// ("Discovery.flac#03") is read from its sheet.
 pub fn read_track(path: &Path) -> Track {
+    if let Some((file, n)) = crate::cue::split(path) {
+        if let Some(t) = crate::cue::sheet_for(&file).and_then(|sh| cue_tracks(&file, &sh).into_iter().find(|t| t.track == n)) {
+            return t;
+        }
+    }
     let (mtime, size) = file_sig(path);
     let mut t = Track {
         path: path.to_path_buf(),
@@ -180,7 +216,8 @@ fn is_app_data(p: &Path) -> bool {
     let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
     const PACKAGES: &[&str] = &[".bundle", ".logicx", ".band", ".app", ".photoslibrary", ".musiclibrary", ".tvlibrary", ".aupreset", ".component"];
     const FOLDERS: &[&str] = &["audio music apps", "apple loops", "logic", "garageband", ".trash", "$recycle.bin"];
-    PACKAGES.iter().any(|e| name.ends_with(e)) || FOLDERS.contains(&name.as_str()) || name.ends_with(".nosync")
+    // and hidden folders, ".original" among them: a single-file album kept once split into songs
+    PACKAGES.iter().any(|e| name.ends_with(e)) || FOLDERS.contains(&name.as_str()) || name.ends_with(".nosync") || (name.starts_with('.') && p.is_dir())
 }
 
 /// Walk all folders, reusing cached entries whose mtime+size are unchanged.
@@ -199,6 +236,22 @@ pub fn scan(folders: &[PathBuf], cache: Vec<Track>, progress: &AtomicUsize) -> V
             }
             let path = entry.path();
             let (mtime, size) = file_sig(path);
+            // one file holding a whole album, with a CUE sheet saying where each song starts
+            if let Some(sheet) = crate::cue::sheet_for(path) {
+                let first = crate::cue::song_path(path, sheet.songs[0].n);
+                let songs = match old.remove(&first) {
+                    // unchanged since last time: the rest of its songs are in the cache too
+                    Some(c) if c.mtime == mtime && c.size == size => {
+                        let mut v = vec![c];
+                        v.extend(sheet.songs[1..].iter().filter_map(|s| old.remove(&crate::cue::song_path(path, s.n))));
+                        if v.len() == sheet.songs.len() { v } else { cue_tracks(path, &sheet) }
+                    }
+                    _ => cue_tracks(path, &sheet),
+                };
+                progress.fetch_add(1, Ordering::Relaxed);
+                out.extend(songs);
+                continue;
+            }
             let t = match old.remove(path) {
                 Some(c) if c.mtime == mtime && c.size == size => c,
                 _ => read_track(path),
@@ -210,23 +263,83 @@ pub fn scan(folders: &[PathBuf], cache: Vec<Track>, progress: &AtomicUsize) -> V
     out
 }
 
+/// A name that ends in a disc number ("Thriller (Disc 2)", "Wall [CD 1]", "Album - Disc 1 of 2",
+/// a folder called "CD2"): the name without it, and the number. The name is empty when it was
+/// only the disc.
+pub fn strip_disc(name: &str) -> (String, Option<u32>) {
+    let low = name.to_lowercase();
+    for word in ["disc", "disk", "cd"] {
+        let Some(at) = low.rfind(word) else { continue };
+        // a word of its own: not "Discovery" or "ABCD1"
+        if at > 0 && low[..at].chars().last().is_some_and(|c| c.is_alphanumeric()) {
+            continue;
+        }
+        let rest = low[at + word.len()..].trim_start_matches([' ', '.', '_', '-', '#']);
+        let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+        if !(1..=2).contains(&digits) {
+            continue;
+        }
+        let n: u32 = rest[..digits].parse().unwrap_or(0);
+        // then maybe "of 2" or "/2", a closing bracket, and nothing else
+        let mut tail = rest[digits..].trim_start();
+        for of in ["of", "/"] {
+            if let Some(t) = tail.strip_prefix(of) {
+                tail = t.trim_start().trim_start_matches(|c: char| c.is_ascii_digit()).trim_start();
+            }
+        }
+        if !tail.trim_start_matches([')', ']', '}']).trim().is_empty() || n == 0 {
+            continue;
+        }
+        let base = name[..at].trim_end().trim_end_matches(['(', '[', '{', '-', ',', '_', ':']).trim_end();
+        return (base.to_string(), Some(n));
+    }
+    (name.to_string(), None)
+}
+
+/// The folder an untagged album is named after and grouped by: the song's own, or the one above
+/// it when that is just "CD1" or "Disc 2"; and a name with the disc number taken off.
+fn album_folder(t: &Track) -> (String, String) {
+    let dir = t.path.parent();
+    let folder = dir.and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let up = dir.and_then(|p| p.parent());
+    match strip_disc(&folder) {
+        (base, Some(_)) if base.is_empty() => {
+            let name = up.and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            (name, up.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default())
+        }
+        // "Album (Disc 1)" next to "Album (Disc 2)": one album in the folder above
+        (base, Some(_)) => (base.clone(), up.map(|p| p.join(&base).to_string_lossy().into_owned()).unwrap_or_default()),
+        _ => (folder, dir.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()),
+    }
+}
+
+/// Which disc of its album a song is on, when its tags don't say: from "(Disc 2)" at the end of
+/// the album's name or from the folder it is in ("CD2", "Album (Disc 2)").
+pub fn fill_disc(t: &mut Track) {
+    if t.disc > 0 {
+        return;
+    }
+    let folder = t.path.parent().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    t.disc = strip_disc(&t.album).1.or(strip_disc(&folder).1).unwrap_or(0);
+}
+
 pub fn album_name_of(t: &Track) -> String {
     if t.album.is_empty() {
-        t.path
-            .parent()
-            .and_then(|p| p.file_name())
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Unknown Album".into())
+        let name = album_folder(t).0;
+        if name.is_empty() { "Unknown Album".into() } else { name }
     } else {
-        t.album.clone()
+        match strip_disc(&t.album) {
+            (base, Some(_)) if !base.is_empty() => base,
+            _ => t.album.clone(),
+        }
     }
 }
 
 pub fn album_key(t: &Track) -> String {
     let name = album_name_of(t).to_lowercase();
     if t.album.is_empty() {
-        // untagged files are grouped by folder
-        let dir = t.path.parent().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
+        // untagged files are grouped by folder (a disc's folder counts as the one above it)
+        let dir = album_folder(t).1.to_lowercase();
         format!("{name}\u{2}{dir}")
     } else if t.album_artist.is_empty() {
         name
@@ -249,16 +362,7 @@ pub fn build_albums(tracks: &[Track]) -> Vec<Album> {
                 (ta.disc, ta.track, &ta.path).cmp(&(tb.disc, tb.track, &tb.path))
             });
             let first = &tracks[idx[0]];
-            let name = if first.album.is_empty() {
-                first
-                    .path
-                    .parent()
-                    .and_then(|p| p.file_name())
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "Unknown Album".into())
-            } else {
-                first.album.clone()
-            };
+            let name = album_name_of(first);
             let artist = if !first.album_artist.is_empty() {
                 first.album_artist.clone()
             } else {
@@ -303,6 +407,7 @@ fn find_folder_image(dir: &Path) -> Option<PathBuf> {
 
 /// Raw image bytes for a track: embedded picture first, then a folder image.
 pub fn cover_bytes(track: &Path) -> Option<Vec<u8>> {
+    let track = &crate::cue::real_file(track);
     if let Ok(tf) = lofty::read_from_path(track) {
         for tag in tf.tags() {
             let pics = tag.pictures();
@@ -435,6 +540,9 @@ fn set_or_remove(tag: &mut Tag, v: &Option<String>, set: impl Fn(&mut Tag, Strin
 }
 
 pub fn write_tags(path: &Path, e: &TagEdit) -> Result<(), String> {
+    if crate::cue::split(path).is_some() {
+        return Err("this song is part of one file split by a CUE sheet; change its details in the .cue file".into());
+    }
     let mut tf = lofty::read_from_path(path).map_err(|x| x.to_string())?;
     let et = edit_type(&tf);
     if tf.tag(et).is_none() {
@@ -529,6 +637,40 @@ pub fn write_folder_cover(dir: &Path, data: &[u8], mime: &MimeType) -> std::io::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disc_numbers_in_names() {
+        assert_eq!(strip_disc("Thriller (Disc 2)"), ("Thriller".into(), Some(2)));
+        assert_eq!(strip_disc("The Wall [CD 1]"), ("The Wall".into(), Some(1)));
+        assert_eq!(strip_disc("Album - Disc 1 of 2"), ("Album".into(), Some(1)));
+        assert_eq!(strip_disc("CD2"), (String::new(), Some(2)));
+        assert_eq!(strip_disc("disk_1"), (String::new(), Some(1)));
+        // not a disc number
+        assert_eq!(strip_disc("Discovery").1, None);
+        assert_eq!(strip_disc("ABCD1").1, None);
+        assert_eq!(strip_disc("Greatest Hits CD").1, None);
+        assert_eq!(strip_disc("Disc 2 Live at Leeds").1, None);
+    }
+
+    /// Two discs of one album, tagged "(Disc 1)" and "(Disc 2)" or untagged in CD1 and CD2
+    /// folders, make one album, not two.
+    #[test]
+    fn discs_make_one_album() {
+        let t = |p: &str, album: &str| {
+            let mut t = Track { path: PathBuf::from(p), album: album.into(), title: "x".into(), ..Default::default() };
+            fill_disc(&mut t);
+            t
+        };
+        let tagged = [t("/m/a/1.mp3", "Wall (Disc 1)"), t("/m/b/1.mp3", "Wall (Disc 2)")];
+        let albums = build_albums(&tagged);
+        assert_eq!((albums.len(), albums[0].name.as_str()), (1, "Wall"));
+        assert_eq!((tagged[0].disc, tagged[1].disc), (1, 2));
+        let folders = [t("/m/Wall/CD1/1.mp3", ""), t("/m/Wall/CD2/1.mp3", ""), t("/m/Other/1.mp3", "")];
+        let albums = build_albums(&folders);
+        assert_eq!(albums.len(), 2);
+        assert!(albums.iter().any(|a| a.name == "Wall" && a.tracks.len() == 2));
+        assert_eq!(folders[1].disc, 2);
+    }
 
     #[test]
     fn names_of_untagged_files() {

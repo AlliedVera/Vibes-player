@@ -1,3 +1,7 @@
+; the exe to pack: release.ps1 can pass another with /DVibesExe=...
+#ifndef VibesExe
+  #define VibesExe "..\target\release\vibes.exe"
+#endif
 ; Inno Setup script. Run ..\release.ps1, which builds the exe first and passes the version.
 #ifndef AppVersion
   #define AppVersion "0.0.0"
@@ -30,7 +34,7 @@ OutputBaseFilename=Vibes-{#AppVersion}-setup
 Name: desktopicon; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [Files]
-Source: "..\target\release\vibes.exe"; DestDir: "{app}"; DestName: "Vibes.exe"; Flags: ignoreversion
+Source: "{#VibesExe}"; DestDir: "{app}"; DestName: "Vibes.exe"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Vibes"; Filename: "{app}\Vibes.exe"

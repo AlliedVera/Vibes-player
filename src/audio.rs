@@ -78,9 +78,80 @@ fn system_decode(_path: &Path) -> Option<std::path::PathBuf> {
 
 pub type AnySource = Box<dyn Source<Item = f32> + Send>;
 
+/// One song out of a longer file (a CUE sheet's): starts at `start`, stops at `end`, and its
+/// times count from its own start, so the player's position and seeking work as for any song.
+struct Window {
+    inner: AnySource,
+    start: Duration,
+    /// samples left to play (all channels), None: to the end of the file
+    left: Option<u64>,
+    len: Option<Duration>,
+}
+
+impl Window {
+    fn new(mut inner: AnySource, start: f64, end: Option<f64>) -> Result<Self, String> {
+        let start = Duration::from_secs_f64(start.max(0.0));
+        if !start.is_zero() {
+            inner.try_seek(start).map_err(|e| format!("can't find the song in the file: {e}"))?;
+        }
+        let len = end.map(|e| Duration::from_secs_f64((e - start.as_secs_f64()).max(0.0)));
+        let mut w = Self { inner, start, left: None, len };
+        w.count_from(Duration::ZERO);
+        Ok(w)
+    }
+
+    fn count_from(&mut self, at: Duration) {
+        let per_sec = self.inner.sample_rate().get() as f64 * self.inner.channels().get() as f64;
+        self.left = self.len.map(|l| (l.saturating_sub(at).as_secs_f64() * per_sec) as u64);
+    }
+}
+
+impl Iterator for Window {
+    type Item = f32;
+    fn next(&mut self) -> Option<f32> {
+        if let Some(l) = &mut self.left {
+            if *l == 0 {
+                return None;
+            }
+            *l -= 1;
+        }
+        self.inner.next()
+    }
+}
+
+impl Source for Window {
+    fn current_span_len(&self) -> Option<usize> {
+        self.inner.current_span_len()
+    }
+    fn channels(&self) -> rodio::ChannelCount {
+        self.inner.channels()
+    }
+    fn sample_rate(&self) -> rodio::SampleRate {
+        self.inner.sample_rate()
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        self.len.or_else(|| self.inner.total_duration().map(|d| d.saturating_sub(self.start)))
+    }
+    fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        let pos = self.len.map_or(pos, |l| pos.min(l));
+        self.inner.try_seek(self.start + pos)?;
+        self.count_from(pos);
+        Ok(())
+    }
+}
+
 /// A decoder for any file Vibes plays: symphonia first, then our own for Dolby audio, then (on a
-/// Mac) the system's.
+/// Mac) the system's. A song from a CUE sheet ("Discovery.flac#03") is its stretch of the file.
 pub fn open(path: &Path) -> Result<AnySource, String> {
+    if let Some((file, n)) = crate::cue::split(path) {
+        let whole = open_file(&file)?;
+        let (start, end) = crate::cue::window(&file, n).ok_or("its CUE sheet is gone or changed")?;
+        return Ok(Box::new(Window::new(whole, start, end)?));
+    }
+    open_file(path)
+}
+
+pub fn open_file(path: &Path) -> Result<AnySource, String> {
     let e = match decode(path) {
         Ok(d) => return Ok(Box::new(d)),
         Err(e) => e,
@@ -187,5 +258,20 @@ mod probe {
             std::thread::sleep(std::time::Duration::from_millis(1200));
             println!("{f}\n  -> {r:?}  pos {:.2}s  empty {}", a.pos(), a.finished());
         }
+    }
+    /// `VIBES_CUE_PROBE=path/to/album.flac#03 cargo test cue_probe -- --ignored --nocapture`:
+    /// opens one song of a CUE sheet without playing it, and counts its samples.
+    #[test]
+    #[ignore]
+    fn cue_probe() {
+        use rodio::Source;
+        let p = std::env::var("VIBES_CUE_PROBE").unwrap_or_default();
+        let mut s = super::open(std::path::Path::new(&p)).expect("opens");
+        let per = s.sample_rate().get() as f64 * s.channels().get() as f64;
+        println!("length {:?}", s.total_duration());
+        let n = s.by_ref().count();
+        println!("played {:.2}s", n as f64 / per);
+        s.try_seek(std::time::Duration::from_secs(200)).expect("seeks");
+        println!("after seeking to 200s, {:.2}s left", s.count() as f64 / per);
     }
 }

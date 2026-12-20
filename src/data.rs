@@ -1,4 +1,4 @@
-//! The data folder: settings, EQ curves, setlists and case art, kept together in one place.
+//! The data folder: settings, EQ curves, playlists and case art, kept together in one place.
 //! It can live anywhere (a synced folder, a USB stick). A short note beside the default place
 //! says where it went, so a newer Vibes on the same computer carries on from it; on another
 //! computer it is chosen once, in Settings › Data.
@@ -9,6 +9,8 @@ use std::sync::OnceLock;
 
 /// The note that points to a chosen folder.
 const NOTE: &str = "data-folder.txt";
+/// The folder made inside a place the user picks, to hold it all.
+const MADE: &str = "VibesData";
 /// eframe's file: the settings, plus window and layout state.
 const SETTINGS: &str = "app.ron";
 const WARN: Color32 = Color32::from_rgb(235, 170, 90);
@@ -134,21 +136,29 @@ fn copy_data(from: &Path, to: &Path, cfg: &Config) -> Result<usize, String> {
     kv.insert("cfg".into(), ron::ser::to_string(cfg).map_err(|e| err(&e))?);
     let text = ron::ser::to_string_pretty(&kv, Default::default()).map_err(|e| err(&e))?;
     write_safely(&to.join(SETTINGS), text.as_bytes()).map_err(|e| err(&e))?;
-    // the list of songs found, so the library shows straight away
-    let lib = from.join("library.json");
-    if lib.is_file() {
-        let _ = std::fs::copy(&lib, to.join("library.json"));
-    }
-    let (src, dst) = (from.join("Case Art"), to.join("Case Art"));
-    let mut n = 0;
-    if let Ok(rd) = std::fs::read_dir(&src) {
-        std::fs::create_dir_all(&dst).map_err(|e| err(&e))?;
-        for e in rd.filter_map(|e| e.ok()).filter(|e| e.path().is_file()) {
-            std::fs::copy(e.path(), dst.join(e.file_name())).map_err(|e| err(&e))?;
-            n += 1;
+    // everything else: the list of songs found, case art, booklets, covers found online,
+    // tempo and key; play counts and wear are in the settings
+    copy_tree(from, to, to)?;
+    Ok(art_count(to))
+}
+
+/// Copies a folder's files and folders into another, leaving out the note, half-written files,
+/// the settings (written above) and the folder being copied into, should it be inside.
+fn copy_tree(from: &Path, to: &Path, target: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(to).map_err(|e| format!("{}: {e}", to.display()))?;
+    for e in std::fs::read_dir(from).map_err(|e| format!("{}: {e}", from.display()))?.filter_map(|e| e.ok()) {
+        let (p, name) = (e.path(), e.file_name());
+        let s = name.to_string_lossy();
+        if p == target || s == NOTE || s == SETTINGS || s.ends_with(".tmp") {
+            continue;
+        }
+        if p.is_dir() {
+            copy_tree(&p, &to.join(&name), target)?;
+        } else {
+            std::fs::copy(&p, to.join(&name)).map_err(|e| format!("{}: {e}", p.display()))?;
         }
     }
-    Ok(n)
+    Ok(())
 }
 
 /// Starts Vibes again and closes this one, to pick up another data folder.
@@ -171,7 +181,7 @@ impl App {
     pub(super) fn data_folder_ui(&mut self, ui: &mut Ui) {
         let w = place();
         ui.label(egui::RichText::new("Data folder").strong());
-        ui.label(egui::RichText::new("Settings, EQ curves, setlists and case art are all kept here. Put it somewhere safe and any newer Vibes can carry on from it.").small().color(DIM));
+        ui.label(egui::RichText::new("Settings, EQ curves, playlists, case art, booklets, play counts and wear are all kept here. Move it somewhere safe, or to a shared folder on a server: point another Vibes at the same VibesData folder and it carries on with all of it.").small().color(DIM));
         if let Some(m) = &w.missing {
             ui.label(egui::RichText::new(format!("Couldn't find {}, so the default folder is in use.", m.display())).small().color(WARN));
         }
@@ -193,7 +203,7 @@ impl App {
             self.data_confirm(ui, &target);
         } else {
             ui.horizontal(|ui| {
-                if glass_button(ui, "Change folder...", false).on_hover_text("Move the data somewhere else, or use data from another computer or an earlier Vibes").clicked() {
+                if glass_button(ui, "Move or use a folder...", false).on_hover_text("Pick a place (a server folder, say): a VibesData folder is made there with everything in it. Or pick a VibesData folder to use the data in it").clicked() {
                     self.choose_data_folder();
                 }
                 if w.chosen && glass_button(ui, "Back to the default", false).clicked() {
@@ -207,12 +217,14 @@ impl App {
     }
 
     pub(super) fn choose_data_folder(&mut self) {
-        let Some(d) = rfd::FileDialog::new().set_title("Choose a folder for the Vibes data").pick_folder() else { return };
+        let Some(d) = rfd::FileDialog::new().set_title("Choose where to keep the Vibes data, or a VibesData folder to use").pick_folder() else { return };
         // the Case Art folder inside one means the folder around it
         let d = match d.parent() {
             Some(up) if d.file_name().is_some_and(|n| n == "Case Art") && has_data(up) => up.to_path_buf(),
             _ => d,
         };
+        // a plain place gets a VibesData folder of its own (or uses the one already there)
+        let d = if has_data(&d) || d.file_name().is_some_and(|n| n.eq_ignore_ascii_case(MADE)) { d } else { d.join(MADE) };
         if Some(&d) == place().dir.as_ref() {
             self.data_ui.msg = "That is the folder in use already".into();
         } else {
@@ -240,7 +252,8 @@ impl App {
                 if theirs {
                     ui.label(format!("This folder already has Vibes data in it, with {} case pictures.", art_count(target)));
                 } else {
-                    ui.label(format!("Your settings, EQ curves, setlists and {mine} case pictures will be copied there. The folder in use now stays as it is, as a spare copy."));
+                    ui.label(format!("Everything will be copied there: settings, EQ curves, playlists, play counts and wear, booklets and {mine} case pictures. The folder in use now stays as it is, as a spare copy."));
+                    ui.label(egui::RichText::new("For other computers to match it up, they need to reach the music by the same path (the same drive letter, or \\\\server\\Music).").small().color(DIM));
                 }
                 ui.label(egui::RichText::new("Vibes starts again to switch.").small().color(DIM));
                 ui.add_space(6.0);

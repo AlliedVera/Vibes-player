@@ -23,8 +23,11 @@ Vibes plays the music files you already have. There is no account and no streami
 
 - **Coverflow**: flick through your albums by cover, or switch to one big cover.
 - **Library**: your albums as jewel cases on a shelf, spine-out on a rack, or lying flat in piles by letter. Click a case to flip it over to its song list.
-- **Setlists**: drag albums and songs into setlists, reorder them, and play or shuffle them.
-- **Mini player**: shrink it to just the album art. The controls appear when you hover.
+- **Playlists**: drag albums and songs into playlists, reorder them, and play or shuffle them.
+- **CUE sheets**: an album ripped as one file with a `.cue` beside it (`Album.flac` + `Album.cue`) shows up as its separate songs, and can be split into a file per song.
+- **Multi-disc albums**: discs tagged "(Disc 1)", "(Disc 2)" or kept in `CD1`/`CD2` folders show as one album.
+- **Library explorer**: see the music folders and files, and tidy them up into one naming pattern.
+- **Mini player**: shrink it to just the album art. The controls appear when you hover. Making the normal window small does the same, and the rest comes back as you make it bigger.
 - **Colours from the cover**: the background and buttons follow the album you are looking at.
 - **Equalizer you can see**: drag 12 points over a live view of the music, and save a curve for a song or a whole album.
 - **Balance output**: moves the volume between songs so they sound equally loud.
@@ -64,19 +67,29 @@ Vibes starts with your Windows Music folder. To add others, open the gear menu a
 | Up / Down | Volume |
 | Esc | Clear the search, or close the equalizer or options |
 
-### Library and setlists
+### Library and playlists
 
 Click the bookshelf button at the top, or press **L**. The window grows to fit.
 
-- **Shelf**, **Spines** and **Stacks** change how the albums are shown. Stacks lays the cases flat, one pile per letter (or decade). **Sort** orders them by artist, album, year or recently added, with letter (or decade) dividers.
-- **Row per letter** (Shelf and Spines) starts each letter on a new row.
-- Click a case and it comes forward and turns over. Click a song on the back to play it, or drag it onto the setlist. Drag the case itself to turn it round and look at its sides and front; let go and it settles on whichever side is nearer, and a click on the front turns it back over. Esc or a click outside puts it back.
-- Open **Setlist** on the right and drag cases onto it. Drag songs inside it to reorder them, or drag one out of the panel to remove it. Double-click a song to play the setlist from there.
-- Use **+** and **...** to make, rename, clear or delete setlists.
+- **Look** steps through Shelf, Spines and Stacks (right-click to go back). Stacks lays the cases flat, one pile per letter (or decade).
+- **Sort** orders the albums by artist, album, year or recently added, with letter (or decade) dividers. The same menu reverses the order, turns on **Row per letter** (Shelf and Spines start each letter on a new row), and chooses whether CDs, cassettes and records get their own shelves.
+- **Show** steps through all albums, CDs, cassettes and records.
+- Click a case and it comes forward and turns over. Click a song on the back to play it, or drag it onto the playlist. Drag the case itself to turn it round and look at its sides and front; let go and it settles on whichever side is nearer, and a click on the front turns it back over. Esc or a click outside puts it back.
+- Open **Playlist** on the right and drag cases onto it. Drag songs inside it to reorder them, or drag one out of the panel to remove it. Double-click a song to play the playlist from there. The arrow at its top right, or the **Playlist** button, folds it away for more room.
+- Use **+** and **...** to make, rename, clear or delete playlists.
+- In a narrow window, Look, Sort and Show fold into one **View** menu, and an open case's buttons fold into an **Album** menu. The library window doesn't get smaller than 640 x 480.
 - Right-click a case (or use **Case art...** on its back) to give it your own front, spine and back. Choose, paste or drop any picture, then drag the box over the part you want. The box keeps the real shape of each part, so one scan of a tray card gives you both the back and the spine.
-- With a back picture, the opened case shows that picture, and you click a song where it is printed to play it (or drag it onto the setlist). When you save a back picture, Vibes reads the song titles printed on it. Reading uses the system's own text recognition, so nothing is sent anywhere.
+- With a back picture, the opened case shows that picture, and you click a song where it is printed to play it (or drag it onto the playlist). When you save a back picture, Vibes reads the song titles printed on it. Reading uses the system's own text recognition, so nothing is sent anywhere.
 - Handwritten or fancy titles often can't be read. In **Case art > Songs**, pick a song and drag a box around it on the picture; Vibes moves on to the next one. Boxes you draw stay when the picture is read again. The same tab can show a song list over the picture instead.
 - No picture of the back or spine? On the **Back** or **Spine** tab of **Case art**, pick one Vibes prints for you: Dark, Paper or Cover for the back, Black, Paper or Bands for the spine. A printed back's songs can be clicked and dragged straight away, with nothing to mark. A picture you add later takes its place.
+
+#### Library explorer
+
+**Explorer** in the library's toolbar (or **Library explorer...** in the player's gear menu) shows the music folders as they are on disk: folders on the left, and on the right what is in the one you pick, with the song details Vibes found. Double-click a song to play it.
+
+- **Tidy up...** renames and moves the folders and songs to one pattern. **Default structure** puts each album in a folder called `Artist - Album (Year)` and names each song `Title - Artist`. **Custom** lets you write your own, with `{artist}`, `{album}`, `{year}`, `{title}`, `{track}`, `{disc}`, `{albumartist}` and `{genre}`; a `/` makes a folder inside a folder. **Tidy up this folder...** does only the albums in the folder you picked.
+- You see every change before anything moves. An album in a folder of its own is moved whole, with its pictures, booklet and rip log. Albums with more than one disc get `Disc 1`, `Disc 2` folders. Play counts, playlists, EQ and case art follow the songs. **Undo tidy-up** puts the last tidy-up back.
+- **Split into N songs** appears for an album kept as one lossless file (FLAC, WAV or AIFF) with a CUE sheet. Each song is written to a FLAC file of its own, sample for sample the same, with its name, number and album filled in. The single file, the sheet and the log are kept in a `.original` folder next to the songs, which the library leaves out; delete it once you are happy.
 
 #### CDs, cassettes and records
 
@@ -140,15 +153,15 @@ Dolby Digital and Dolby Digital Plus in M4A / MP4 play too, including Dolby Atmo
 
 ## Where settings are kept
 
-Everything Vibes keeps (settings, EQ curves, setlists, case art) is in one data folder. By default that is:
+Everything Vibes keeps (settings, EQ curves, playlists, case art, booklets, play counts and wear) is in one data folder. By default that is:
 
 - **Windows, installed:** `%APPDATA%\Vibes`. The uninstaller asks whether to delete it.
 - **macOS:** `~/Library/Application Support/Vibes`.
 - **Portable:** the `Vibes-data` folder next to the exe.
 
-You can keep it anywhere else, such as a synced folder or a USB stick: **Options > Data > Change folder...**. Pick an empty folder and your data is copied there (the old folder stays as a spare copy); pick a folder that already has Vibes data and Vibes uses that instead. Vibes restarts to switch. A newer Vibes on the same computer finds the folder by itself. On another computer, or with a fresh copy that has no music yet, choose it once (**Use data from an earlier Vibes...** in the empty library does the same). The uninstaller never touches a folder you chose.
+You can keep it anywhere else, such as a server, a synced folder or a USB stick: **Options > Data > Move or use a folder...**. Pick a place and a `VibesData` folder is made there with everything copied into it (the old folder stays as a spare copy); pick a folder that already has Vibes data and Vibes uses that instead. Vibes restarts to switch. A newer Vibes on the same computer finds the folder by itself. On another computer, point Vibes at the same `VibesData` folder once and it carries on with the same cases, plays and wear; the music has to be reachable by the same path there (the same drive letter, or `\\server\Music`). Don't run two copies on the same folder at once: the last one to close wins. With a fresh copy that has no music yet, choose it once (**Use data from an earlier Vibes...** in the empty library does the same). The uninstaller never touches a folder you chose.
 
-**Options > Data** also makes backups. **Export** saves either the settings and case art, or everything with the songs, into one `.zip`. **Import** reads such a file and asks where to put the songs before changing anything. Paths in setlists and EQ settings are updated to the new place, and this computer's window sizes are kept.
+**Options > Data** also makes backups. **Export** saves either the settings and case art, or everything with the songs, into one `.zip`. **Import** reads such a file and asks where to put the songs before changing anything. Paths in playlists and EQ settings are updated to the new place, and this computer's window sizes are kept.
 
 To put Vibes in the menu bar (macOS) or the system tray (Windows), turn it on in **Options > Window**.
 
