@@ -123,6 +123,7 @@ pub fn paint_back(p: &egui::Painter, r: Rect, style: u8, info: &BackInfo, fade: 
     if !wide && info.songs.iter().any(|s| s.3.is_some()) {
         size = size.min((col_w / 20.0).max(size * 0.75));
     }
+    let key_w = widest(p, FontId::proportional(size * 0.85), info.songs.iter().filter_map(|s| Some(s.3.as_ref()?.1.clone())));
     for (i, ((num, title, secs, found), cell)) in info.songs.iter().zip(cells.iter().copied()).enumerate() {
         let row = i % rows;
         let x = cell.left();
@@ -138,7 +139,7 @@ pub fn paint_back(p: &egui::Painter, r: Rect, style: u8, info: &BackInfo, fade: 
             let bpm_x = key_x - size * 2.3;
             let left = bpm_x - size * if wide { 3.6 } else { 1.7 };
             let bpm = if wide { format!("{bpm} BPM") } else { bpm.clone() };
-            p.text(pos2(key_x, cy), Align2::RIGHT_CENTER, key, FontId::proportional(size * 0.85), a(accent));
+            p.text(pos2(key_x - key_w, cy), Align2::LEFT_CENTER, key, FontId::proportional(size * 0.85), a(accent));
             p.text(pos2(bpm_x, cy), Align2::RIGHT_CENTER, bpm, FontId::proportional(size * 0.85), a(dim));
             end = left;
         }

@@ -27,18 +27,19 @@ Vibes plays the music files you already have. There is no account, just your alb
 - **CUE sheets**: an album ripped as one file with a `.cue` beside it (`Album.flac` + `Album.cue`) shows up as its separate songs, and can be split into a file per song.
 - **Multi-disc albums**: discs tagged "(Disc 1)", "(Disc 2)" or kept in `CD1`/`CD2` folders show as one album.
 - **Library explorer**: see the music folders and files, and tidy them up into one naming pattern.
-- **Visualiser**: eight styles that play with the album cover, in the player, in the tiny window or on the whole screen.
+- **Visualiser**: fourteen styles that play with the album cover, in the player, in the tiny window or on the whole screen.
 - **Internet radio**: a radio with a dial you turn, and a band of its own for the stations you save.
 - **Four looks**: Glass, Midnight, 8-bit and Aero.
 - **Mini player**: shrink it to just the album art. The controls appear when you hover. Making the normal window small does the same, and the rest comes back as you make it bigger.
 - **Colours from the cover**: the background and buttons follow the album you are looking at.
-- **Equalizer you can see**: drag 12 points over a live view of the music, and save a curve for a song or a whole album.
+- **Equalizer you can see**: drag 12 points over a live view of the music, and save a curve for a song, a whole album or a radio station.
 - **Balance output**: moves the volume between songs so they sound equally loud.
 - **Tag and artwork editor**: fix titles, artists and covers for one song or a whole album.
 - **Quick search**: type a song, artist or album and pick it from the dropdown.
 - **Several music folders**: add as many as you like and turn each one on or off.
 - **Click the songs on a scanned case back**: Vibes reads the song titles printed on a back picture, and you click them where they are printed to play.
 - **Backups**: export your settings and case art (or everything, songs included) to one file, and import it on another computer.
+- **Media keys** (Windows): the play, pause and skip keys on your keyboard or headset, and the player Windows shows with its volume, work with your music and the radio.
 - **Menu bar or tray icon**: play, pause and skip from the macOS menu bar or the Windows system tray.
 
 ## Download
@@ -60,6 +61,8 @@ Vibes starts with your Windows Music folder. To add others, open the gear menu a
 
 - Click the centre cover to play or pause that album. Click a side cover to jump to it.
 - Browse with the mouse wheel, by dragging, or with the arrow keys.
+- The shuffle button (or **S**) goes through the whole library, the album that is playing, and off. The song that is on keeps playing; what comes after it changes.
+- Vibes remembers the song you were on when you close it. Press play to carry on from the same place.
 - The list button at the top shows or hides the songs. The one next to it picks what is shown above them: cover flow, one big cover, the mosaic or the visualiser. In a wider window each has a button of its own.
 
 | Key | Action |
@@ -67,6 +70,9 @@ Vibes starts with your Windows Music folder. To add others, open the gear menu a
 | Space | Play / pause |
 | Left / Right | Browse albums, change the visualiser's style, or tune the radio |
 | Enter | Play the selected album |
+| Ctrl + Left / Right | Last or next song, or station (Cmd on a Mac) |
+| Ctrl + F | Search |
+| S | Shuffle: library, album, off |
 | Up / Down | Volume |
 | L | Library |
 | M | Mosaic |
@@ -78,7 +84,9 @@ Vibes starts with your Windows Music folder. To add others, open the gear menu a
 
 ### Visualiser
 
-Press **V**, or pick it from the button next to the list button. The styles are Record, Skyline, Ripples, Tiles, Tunnel, Wave, Lights and Stars. Scroll over it, click near its left or right edge, or use the arrow keys to change the style. Double-click it (or press **F11**) to fill the screen; Esc goes back.
+Press **V**, or pick it from the button next to the list button. The styles are Record, Skyline, Ripples, Tiles, Tunnel, Wave, Lights, Stars, Gallery (covers from all over your library), Cube, Kaleidoscope, Ridges, Shatter and Slices. Scroll over it, click near its left or right edge, or use the arrow keys to change the style. Double-click it (or press **F11**) to fill the screen; Esc goes back.
+
+The button in its top right corner (or a right click) lists the styles. **Auto** there changes the style by itself: every 15 or 30 seconds, every minute, or with every song.
 
 It works in the tiny window too: use the button at the top left of the cover, or right-click it.
 
@@ -89,6 +97,7 @@ Click the radio button at the top, or press **R**. Your music pauses, and the pl
 - Drag the dial, turn the knob or scroll to go through the stations. Let go and it settles on the nearest one and tunes in.
 - **All stations** has the most popular stations, and you can search by name or pick a country and a kind of music. The star saves a station and gives it a frequency of its own.
 - **My FM** has only the stations you saved, each at its frequency between 87.5 and 108 MHz. Click a frequency in the list to move a station.
+- The curve you set in **EQ** can be saved for the station that is on, and comes back whenever you tune in to it.
 - The static between stations can be turned off in **Options > Look**.
 
 The list comes from [radio-browser.info](https://www.radio-browser.info), a free community directory. Vibes connects to it, and to the stations you tune in to, only when you open the radio. The equaliser, the visualiser and the tiny window work with the radio as well.
@@ -111,6 +120,7 @@ Click the bookshelf button at the top, or press **L**. Each view keeps its own w
 - **Look** steps through Shelf, Spines and Stacks (right-click to go back). Stacks lays the cases flat, one pile per letter (or decade).
 - **Sort** orders the albums by artist, album, year or recently added, with letter (or decade) dividers. The same menu reverses the order, turns on **Row per letter** (Shelf and Spines start each letter on a new row), and chooses whether CDs, cassettes and records get their own shelves.
 - **Show** steps through all albums, CDs, cassettes and records.
+- **Search** leaves only the albums that match, by album, artist or song. Esc clears it.
 - Click a case and it comes forward and turns over. Click a song on the back to play it, or drag it onto the playlist. Drag the case itself to turn it round and look at its sides and front; let go and it settles on whichever side is nearer, and a click on the front turns it back over. Esc or a click outside puts it back.
 - Open **Playlist** on the right and drag cases onto it. Drag songs inside it to reorder them, or drag one out of the panel to remove it. Double-click a song to play the playlist from there. The arrow at its top right, or the **Playlist** button, folds it away for more room.
 - Use **+** and **...** to make, rename, clear or delete playlists.
@@ -159,7 +169,7 @@ Each album can come on a **CD**, a **Cassette** or **Vinyl**. Pick one from **Co
 - **Albums with missing details** (Settings > Playback): albums with no tags, no year or no cover can be looked up in the background. **Suggest** (the default) offers what it found under **Found online** in the library toolbar. **Fill in by itself** fills only the gaps when the match is sure: same name, artist and number of songs. **Off** only looks albums up when you ask.
 - **Updates:** Vibes checks the project's GitHub releases at most once a day (Settings > About). An **Update** button appears when there is a newer version. The installed copy runs the new setup quietly and starts again; the portable exe replaces itself. Releases need files named like `Vibes-0.2.0-setup.exe` and `Vibes-0.2.0-portable.exe`.
 - **Show** (in the library toolbar) picks All, CDs, Cassettes or Records. With All you can also choose **All together, records behind the CDs**, which mixes the formats on the same shelves.
-- **CD:** click the left half of the front to open the case. The disc sits in the tray and the booklet is inside the lid. Click the disc to play it. An album with several discs shows CD 1, CD 2 and so on.
+- **CD:** click the left half of the front to open the case. The disc sits in the tray and the first page of the booklet is inside the lid; click it to read the rest. Click the disc to play it. An album with several discs shows CD 1, CD 2 and so on.
 - **Cassette:** click the left half of the front, or **Take the tape out** on the back. The tape comes out with its songs underneath. Click it to play that side, or drag it sideways to turn it to the other side.
 - **Vinyl:** click the front, or **Take the record out** on the back. One or two records slide out of the sleeve. Click one to play its side, or drag it sideways to turn it over. Sides run A, B, C, D. Without disc tags, long albums are split across more records.
 - With no picture of the disc, tape or record label, Vibes prints one from the album's name, artist and colours. To use your own, add it in **Case art > Disc / Tape / Record**.

@@ -62,7 +62,7 @@ pub fn total_files() -> usize {
 /// Write the demo library into `dir`, skipping albums that are already there.
 pub fn generate(dir: &Path, progress: &AtomicUsize) -> Result<(), String> {
     for (ai, &(artist, album, year, genre, n)) in ALBUMS.iter().enumerate() {
-        let folder = dir.join(format!("{artist} - {album}"));
+        let folder = dir.join(format!("{artist} - {album}").replace('/', "-"));
         std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
         let seed = hash(album);
         let cover = folder.join("cover.png");

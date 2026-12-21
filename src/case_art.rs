@@ -352,7 +352,7 @@ impl App {
         let img = art_path(&key, part).and_then(|p| image::open(p).ok()).map(|i| i.to_rgba8());
         match img {
             Some(img) => {
-                let t = ctx.load_texture(format!("case-{part}-{key}"), to_color_image(&img), TextureOptions::LINEAR);
+                let t = ctx.load_texture(format!("case-{part}-{key}"), to_color_image(&img), theme::SMOOTH);
                 let id = t.id();
                 self.lib.art_tex.insert((key, part), t);
                 Some(id)
@@ -402,6 +402,14 @@ impl App {
         }
     }
 
+    /// The editor on its booklet tab.
+    pub(super) fn open_art_editor_booklet(&mut self, ctx: &egui::Context, ai: usize) {
+        self.open_art_editor(ctx, ai);
+        if let Some(ed) = self.lib.art_editor.as_mut() {
+            ed.booklet = true;
+        }
+    }
+
     /// Files dropped while the editor is on its booklet tab become pages. True if taken.
     pub(super) fn art_editor_takes_pages(&mut self, files: &[PathBuf]) -> bool {
         let Some(ed) = self.lib.art_editor.as_ref().filter(|e| e.booklet) else { return false };
@@ -441,14 +449,17 @@ impl App {
                 let cell = Rect::from_min_size(zone.min + vec2(12.0 + c as f32 * (tw + gap), 12.0 + r as f32 * (th + 20.0 + gap)), vec2(tw, th));
                 let resp = ui.interact(cell, ui.id().with(("page", i)), Sense::click());
                 match self.booklet_page(ctx, ed.ai, i) {
-                    Some(t) => {
+                    crate::booklet::Page::Loading(_) => {
+                        p.rect_filled(cell, 6.0, Color32::from_white_alpha(14));
+                    }
+                    crate::booklet::Page::Ready(t) => {
                         let [iw, ih] = t.size();
                         let a = iw as f32 / ih as f32;
                         let fit = if a > tw / th { vec2(tw, tw / a) } else { vec2(th * a, th) };
                         let pr = Rect::from_center_size(cell.center(), fit);
                         p.image(t.id(), pr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
                     }
-                    None => {
+                    crate::booklet::Page::No => {
                         p.rect_filled(cell, 6.0, Color32::from_rgb(170, 50, 50));
                         let pdf = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
                         p.text(cell.center(), Align2::CENTER_CENTER, if pdf { "PDF" } else { "?" }, theme::font(20.0), Color32::WHITE);

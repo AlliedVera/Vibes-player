@@ -27,6 +27,7 @@ mod library;
 mod look;
 mod loudness;
 mod media;
+mod media_keys;
 mod search;
 mod shelf;
 mod explorer;
@@ -100,6 +101,10 @@ struct Config {
     /// find the tempo, key and form of every song by itself, not only the playing one
     listen_all: bool,
     repeat: u8, // 0 off, 1 all, 2 one
+    /// songs in a mixed order: 0 off, 1 the whole library, 2 the album that is playing
+    shuffle: u8,
+    /// the song that was on when Vibes was closed, and how far it was
+    resume: Option<(PathBuf, f32)>,
     last_album: String,
     view: u8,      // 0 coverflow, 1 big art, 2 mini, 3 library
     last_full: u8, // last non-mini view
@@ -181,10 +186,13 @@ struct Config {
     /// the player and the tiny window show the visualiser
     vis: bool,
     vis_style: u8,
+    /// the visualiser changes its style by itself (visual::EVERY), 0 for never
+    vis_auto: u8,
     radio: radio::RadioCfg,
     eq2_default: eq::Curve,
     eq2_tracks: HashMap<String, eq::Curve>, // key = file path
     eq2_albums: HashMap<String, eq::Curve>, // key = album_key
+    eq2_stations: HashMap<String, eq::Curve>, // key = the radio station's address
     // old gain-only profiles, read once and converted
     #[serde(skip_serializing)]
     eq_default: [f32; 12],
@@ -204,7 +212,7 @@ impl Default for Config {
                 folders.push(Source { path: m, enabled: true });
             }
         }
-        Self { folders, volume: 0.8, on_top: false, show_list: true, mosaic: false, listen_all: true, repeat: 0, last_album: String::new(), view: 0, last_full: 0, normal_size: [345.0, 525.0], mini_size: [250.0, 250.0], balance: false, balance_target: None, eq_on: true, lib_mode: 0, lib_sort: 0, lib_desc: false, lib_rows: false, lib_zoom: 1.0, lib_format: 0, lib_mix: false, tray: false, lib_size: [1180.0, 780.0], setlist_open: false, playlists: vec![], playlist: 0, case_art: HashMap::new(), case_spots: HashMap::new(), case_back_list: vec![], case_gen: HashMap::new(), case_format: HashMap::new(), booklets: HashMap::new(), plays: HashMap::new(), played_secs: 0.0, listen_since: 0, stats_top: 5, stats_kind: 0, meta_auto: 1, meta_checked: HashMap::new(), meta_found: HashMap::new(), mb_release: HashMap::new(), update_check: true, update_last: 0, eq_default: [0.0; 12], eq_tracks: HashMap::new(), eq_albums: HashMap::new(), eq2_default: eq::Curve::default(), eq2_tracks: HashMap::new(), eq2_albums: HashMap::new(), tidy_folder: tidy::DEFAULT_FOLDER.into(), tidy_file: tidy::DEFAULT_FILE.into(), heard: HashMap::new(), dust_since: 0, theme: theme::GLASS, accent: 0, accent_own: [84, 156, 240], pixel_covers: true, vis: false, vis_style: 0, radio: Default::default() }
+        Self { folders, volume: 0.8, on_top: false, show_list: true, mosaic: false, listen_all: true, repeat: 0, shuffle: 0, resume: None, last_album: String::new(), view: 0, last_full: 0, normal_size: [345.0, 525.0], mini_size: [250.0, 250.0], balance: false, balance_target: None, eq_on: true, lib_mode: 0, lib_sort: 0, lib_desc: false, lib_rows: false, lib_zoom: 1.0, lib_format: 0, lib_mix: false, tray: false, lib_size: [1180.0, 780.0], setlist_open: false, playlists: vec![], playlist: 0, case_art: HashMap::new(), case_spots: HashMap::new(), case_back_list: vec![], case_gen: HashMap::new(), case_format: HashMap::new(), booklets: HashMap::new(), plays: HashMap::new(), played_secs: 0.0, listen_since: 0, stats_top: 5, stats_kind: 0, meta_auto: 1, meta_checked: HashMap::new(), meta_found: HashMap::new(), mb_release: HashMap::new(), update_check: true, update_last: 0, eq_default: [0.0; 12], eq_tracks: HashMap::new(), eq_albums: HashMap::new(), eq2_default: eq::Curve::default(), eq2_tracks: HashMap::new(), eq2_albums: HashMap::new(), eq2_stations: HashMap::new(), tidy_folder: tidy::DEFAULT_FOLDER.into(), tidy_file: tidy::DEFAULT_FILE.into(), heard: HashMap::new(), dust_since: 0, theme: theme::GLASS, accent: 0, accent_own: [84, 156, 240], pixel_covers: true, vis: false, vis_style: 0, vis_auto: 0, radio: Default::default() }
     }
 }
 
@@ -466,6 +474,8 @@ struct App {
     backup: backup::Backup,
     data_ui: data::DataUi,
     tray: Option<tray::Tray>,
+    /// the play and skip keys of the keyboard, and Windows' own player
+    keys: Option<media_keys::Keys>,
     settings_tab: usize,
     editor: Option<Editor>,
     status: String,
@@ -493,6 +503,13 @@ struct App {
     /// when the pointer last moved over the visualiser on the whole screen
     vis_moved: f64,
     radio: radio_ui::RadioUi,
+    /// the song in the queue was left off at this second last time; it carries on from there
+    resume: Option<f32>,
+}
+
+/// The width of the widest of these texts, for lining up a column.
+fn widest(p: &egui::Painter, font: FontId, texts: impl Iterator<Item = String>) -> f32 {
+    texts.map(|t| p.layout_no_wrap(t, font.clone(), Color32::WHITE).size().x).fold(0.0, f32::max)
 }
 
 fn fmt_time(secs: f32) -> String {
@@ -580,6 +597,7 @@ impl App {
             backup: backup::Backup::default(),
             data_ui: Default::default(),
             tray: None,
+            keys: None,
             settings_tab: 0,
             editor: None,
             status: String::new(),
@@ -598,12 +616,23 @@ impl App {
             vis_named: None,
             vis_moved: 0.0,
             radio: Default::default(),
+            resume: None,
         };
         update::tidy();
         app.new_pictures(&cc.egui_ctx);
         // closed while the visualiser filled the screen: start as a window
         if cfg!(windows) {
             cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+        // the window is there, so smooth edges work here (see smooth_start)
+        if cc.gl.as_ref().is_some_and(|gl| {
+            use eframe::glow::HasContext;
+            // SAFETY: only asks for a number
+            unsafe { gl.get_parameter_i32(eframe::glow::SAMPLES) > 0 }
+        }) {
+            if let Some(f) = smooth_note() {
+                let _ = std::fs::remove_file(f);
+            }
         }
         // folders passed on the command line are added as sources
         for a in std::env::args().skip(1) {
@@ -619,6 +648,10 @@ impl App {
         app.eq = app.cfg.eq2_default;
         app.apply_eq();
         win::attach(cc);
+        // a copy that only takes a picture of itself leaves the keys alone
+        if std::env::var("VIBES_SHOT").is_err() {
+            app.keys = media_keys::Keys::new(&cc.egui_ctx, win::hwnd());
+        }
         app.cfg.mini_size = [app.cfg.mini_size[0].min(app.cfg.mini_size[1]).max(120.0); 2];
         if app.cfg.view == 2 {
             win::set_mini(true);
@@ -644,6 +677,13 @@ impl App {
             app.cfg.folders = vec![Source { path: m.clone(), enabled: true }];
             app.tracks.retain(|t| t.path.starts_with(&m));
             app.rebuild(None);
+        }
+        // ready to carry on with the last song, without playing it yet
+        if let Some((path, at)) = app.cfg.resume.take() {
+            if let Some(t) = app.tracks.iter().find(|t| t.path == path).cloned() {
+                app.queue_from(&t);
+                app.resume = Some(at);
+            }
         }
         app.learn_writing(&cc.egui_ctx);
         app.start_scan(&cc.egui_ctx);
@@ -832,9 +872,9 @@ impl App {
                     let soft = if theme::pixel() { TextureOptions::NEAREST } else { TextureOptions::LINEAR };
                     self.ambient.insert(r.key.clone(), ctx.load_texture(format!("amb-{}", r.key), amb, soft));
                     let h = if theme::pixel() && self.cfg.pixel_covers {
-                        ctx.load_texture(format!("cover-{}", r.key), theme::pixel_picture(&img), TextureOptions::NEAREST)
+                        ctx.load_texture(format!("cover-{}", r.key), theme::pixel_picture(&img), theme::BLOCKY)
                     } else {
-                        ctx.load_texture(format!("cover-{}", r.key), img, TextureOptions::LINEAR)
+                        ctx.load_texture(format!("cover-{}", r.key), img, theme::SMOOTH)
                     };
                     self.cover_seen.insert(r.key.clone(), true);
                     self.covers.insert(r.key, Cover::Tex(h));
@@ -847,12 +887,14 @@ impl App {
         }
     }
 
-    fn ensure_covers(&mut self) {
+    /// Loads the covers up to `reach` places either side of the one in front.
+    fn ensure_covers(&mut self, reach: usize) {
         if self.view.is_empty() {
             return;
         }
         let center = self.cf_pos.round() as i64;
-        let near: Vec<usize> = (-8i64..=8).map(|o| center + o).filter(|&v| v >= 0 && (v as usize) < self.view.len()).map(|v| v as usize).collect();
+        let reach = reach.max(8) as i64;
+        let near: Vec<usize> = (-reach..=reach).map(|o| center + o).filter(|&v| v >= 0 && (v as usize) < self.view.len()).map(|v| v as usize).collect();
         self.ensure_covers_of(&near, self.view[self.cf_target.min(self.view.len() - 1)]);
     }
 
@@ -863,6 +905,7 @@ impl App {
             return;
         }
         self.cover_center.store(first, Ordering::Relaxed);
+        library::COVER_REACH.store(places.iter().map(|&v| self.view[v].abs_diff(first)).max().unwrap_or(0).max(12), Ordering::Relaxed);
         let center = self.cf_pos.round() as i64;
         for &vi in places {
             let ai = self.view[vi];
@@ -946,11 +989,76 @@ impl App {
 
     fn play_album(&mut self, ai: usize, start: usize) {
         let q: Vec<Track> = self.albums[ai].tracks.iter().map(|&t| self.tracks[t].clone()).collect();
+        // an album picked by hand is what plays, not the mixed library
+        if self.cfg.shuffle == 1 {
+            self.cfg.shuffle = 0;
+        }
         self.follow = false;
         self.queue = q;
         self.qi = start.min(self.queue.len().saturating_sub(1));
+        if self.cfg.shuffle == 2 {
+            self.mix_rest();
+        }
         self.fails = 0;
         self.play_current();
+    }
+
+    /// The album as a whole, not from a song that was picked: shuffled, it starts anywhere.
+    fn play_whole(&mut self, ai: usize) {
+        let n = self.albums[ai].tracks.len().max(1);
+        let start = if self.cfg.shuffle == 2 { (self.rand() % n as u64) as usize } else { 0 };
+        self.play_album(ai, start);
+    }
+
+    fn mix(&mut self, q: &mut [Track]) {
+        for i in (1..q.len()).rev() {
+            let j = (self.rand() % (i as u64 + 1)) as usize;
+            q.swap(i, j);
+        }
+    }
+
+    /// The song at `qi` first, the others after it in a mixed order.
+    fn mix_rest(&mut self) {
+        let mut q = std::mem::take(&mut self.queue);
+        if !q.is_empty() {
+            let first = q.remove(self.qi.min(q.len() - 1));
+            self.mix(&mut q);
+            q.insert(0, first);
+        }
+        self.queue = q;
+        self.qi = 0;
+    }
+
+    /// The queue as the shuffle button has it, round the song given: its album, or everything.
+    fn queue_from(&mut self, t: &Track) {
+        let key = album_key(t);
+        let all = self.cfg.shuffle == 1;
+        let q: Vec<Track> = self.albums.iter().filter(|a| all || a.key == key).flat_map(|a| a.tracks.iter().map(|&i| self.tracks[i].clone())).collect();
+        match q.iter().position(|x| x.path == t.path) {
+            Some(i) => (self.queue, self.qi) = (q, i),
+            // no longer in the library
+            None => (self.queue, self.qi) = (vec![t.clone()], 0),
+        }
+        if self.cfg.shuffle != 0 {
+            self.mix_rest();
+        }
+        self.follow = all;
+    }
+
+    /// The shuffle button: off, the whole library, the album. The song that is on stays on, only
+    /// what comes after it changes; with nothing on, it starts playing.
+    fn set_shuffle(&mut self, mode: u8) {
+        self.cfg.shuffle = mode;
+        match self.queue.get(self.qi).filter(|_| self.audio.has_track() || self.resume.is_some()).cloned() {
+            Some(t) => self.queue_from(&t),
+            None if mode == 1 => self.shuffle_all(),
+            None if mode == 2 => {
+                if let Some(&ai) = self.view.get(self.cf_target) {
+                    self.play_whole(ai);
+                }
+            }
+            None => {}
+        }
     }
 
     fn shuffle_all(&mut self) {
@@ -959,10 +1067,7 @@ impl App {
             .iter()
             .flat_map(|&a| self.albums[a].tracks.iter().map(|&t| self.tracks[t].clone()).collect::<Vec<_>>())
             .collect();
-        for i in (1..q.len()).rev() {
-            let j = (self.rand() % (i as u64 + 1)) as usize;
-            q.swap(i, j);
-        }
+        self.mix(&mut q);
         self.follow = true;
         self.queue = q;
         self.qi = 0;
@@ -972,6 +1077,7 @@ impl App {
 
     fn play_current(&mut self) {
         let Some(t) = self.queue.get(self.qi).cloned() else { return };
+        self.resume = None;
         if self.cfg.radio.on {
             self.radio_leave();
         }
@@ -1006,6 +1112,17 @@ impl App {
         if self.qi + 1 < self.queue.len() {
             self.qi += 1;
         } else if self.cfg.repeat == 1 {
+            if self.cfg.shuffle != 0 {
+                // another order for the next round, not starting with the song that just ended
+                let mut q = std::mem::take(&mut self.queue);
+                let last = q.last().map(|t| t.path.clone());
+                self.mix(&mut q);
+                let n = q.len();
+                if n > 1 && q.first().map(|t| &t.path) == last.as_ref() {
+                    q.swap(0, n - 1);
+                }
+                self.queue = q;
+            }
             self.qi = 0;
         } else {
             return;
@@ -1073,6 +1190,39 @@ impl App {
         }
     }
 
+    /// Tells the system's media controls what is playing, and does what was pressed there.
+    fn tick_keys(&mut self, ctx: &egui::Context) {
+        let Some(k) = &self.keys else { return };
+        for p in k.presses() {
+            use media_keys::Press;
+            match p {
+                Press::Play if !self.sounding() => self.press_play(ctx),
+                Press::Pause if self.sounding() => self.press_play(ctx),
+                Press::Next => self.press_skip(ctx, 1),
+                Press::Prev => self.press_skip(ctx, -1),
+                Press::Seek(to) if !self.cfg.radio.on && self.audio.has_track() => self.audio.seek(to),
+                _ => {}
+            }
+        }
+        let playing = self.sounding();
+        let now = if self.cfg.radio.on {
+            let (title, artist) = self.now_text();
+            Some(media_keys::Now { title, artist, album: "Internet radio".into(), ..Default::default() })
+        } else {
+            self.queue.get(self.qi).filter(|_| self.audio.has_track()).map(|t| media_keys::Now {
+                title: t.title.clone(),
+                artist: t.artist.clone(),
+                album: t.album.clone(),
+                art: Some((album_key(t), t.path.clone())),
+                secs: t.secs as f32,
+            })
+        };
+        let pos = if self.cfg.radio.on { 0.0 } else { self.audio.pos() };
+        if let Some(k) = &mut self.keys {
+            k.show(now, playing, pos);
+        }
+    }
+
     /// The play button: for the song, or the radio when that is what is on.
     fn press_play(&mut self, ctx: &egui::Context) {
         if self.cfg.radio.on { self.radio_toggle(ctx) } else { self.toggle_pause() }
@@ -1092,9 +1242,15 @@ impl App {
             let p = self.audio.is_paused();
             self.audio.set_paused(!p);
         } else if !self.queue.is_empty() {
+            let at = self.resume.take();
             self.play_current();
+            if let Some(at) = at.filter(|_| self.audio.has_track()) {
+                self.audio.seek(at);
+            }
+        } else if self.cfg.shuffle == 1 {
+            self.shuffle_all();
         } else if let Some(&ai) = self.view.get(self.cf_target) {
-            self.play_album(ai, 0);
+            self.play_whole(ai);
         }
     }
 
@@ -1105,7 +1261,9 @@ impl App {
                 if self.qi + 1 < self.queue.len() || self.cfg.repeat == 1 {
                     self.next();
                 } else {
+                    // all played: the play button starts it over
                     self.audio.stop();
+                    self.qi = 0;
                 }
             }
         }
@@ -1219,6 +1377,21 @@ impl App {
         if ctx.egui_wants_keyboard_input() || ctx.memory(|m| m.top_modal_layer().is_some()) {
             return;
         }
+        // Ctrl (Cmd on a Mac) and an arrow: the song before or after, or the station
+        let held = ctx.input(|i| i.modifiers.command || i.modifiers.ctrl || i.modifiers.alt);
+        if held {
+            let (l, r, find) = ctx.input(|i| (i.key_pressed(Key::ArrowLeft), i.key_pressed(Key::ArrowRight), i.modifiers.command && i.key_pressed(Key::F)));
+            if ctx.input(|i| i.modifiers.command) && l != r {
+                self.press_skip(ctx, if r { 1 } else { -1 });
+            }
+            if find && self.cfg.view == 3 && self.lib.explorer.is_none() {
+                ctx.memory_mut(|m| m.request_focus(egui::Id::new("lib_search")));
+            } else if find && self.cfg.view < 2 && !self.vis_full {
+                self.show_settings = false;
+                ctx.memory_mut(|m| m.request_focus(egui::Id::new(if self.cfg.radio.on { "radio_search" } else { "search_box" })));
+            }
+            return;
+        }
         let (space, left, right, enter, up, down) = ctx.input(|i| {
             (
                 i.key_pressed(Key::Space),
@@ -1244,6 +1417,9 @@ impl App {
             if let Some(s) = self.shown_station() {
                 self.toggle_fav(&s);
             }
+        }
+        if !self.cfg.radio.on && ctx.input(|i| i.key_pressed(Key::S)) {
+            self.set_shuffle((self.cfg.shuffle + 1) % 3);
         }
         if lib_key && !self.vis_full {
             let v = if self.cfg.view == 3 { self.cfg.last_full } else { 3 };
@@ -1290,7 +1466,7 @@ impl App {
         }
         if enter {
             if let Some(&ai) = self.view.get(self.cf_target) {
-                self.play_album(ai, 0);
+                self.play_whole(ai);
             }
         }
     }
@@ -1440,11 +1616,13 @@ impl App {
         } else {
             ctx.request_repaint();
         }
-        self.ensure_covers();
+        // as many as there is room for: a wide window shows more of them
+        let half = rect.width() / 2.0 / s;
+        let span = if flat { half / 1.08 + 0.5 } else { (half + 0.24 - 0.56) / 0.17 + 1.0 }.clamp(2.0, 40.0);
+        self.ensure_covers(span.ceil() as usize + 2);
 
         // --- draw far -> near
         let cy = if flat { rect.center().y } else { rect.top() + rect.height() * 0.44 };
-        let span = if flat { 2.0 } else { 5.0 };
         let lo = (self.cf_pos - span).floor().max(0.0) as usize;
         let hi = ((self.cf_pos + span).ceil() as usize).min(n - 1);
         let mut order: Vec<usize> = (lo..=hi).collect();
@@ -1491,17 +1669,11 @@ impl App {
                     let vi = *vi;
                     if vi == self.cf_target {
                         let ai = self.view[vi];
-                        let playing_this = self
-                            .queue
-                            .first()
-                            .zip(self.albums[ai].tracks.first())
-                            .map(|(q, &t)| q.path == self.tracks[t].path)
-                            .unwrap_or(false)
-                            && self.audio.has_track();
+                        let playing_this = self.audio.has_track() && self.queue.get(self.qi).is_some_and(|t| album_key(t) == self.albums[ai].key);
                         if playing_this {
                             self.toggle_pause();
                         } else {
-                            self.play_album(ai, 0);
+                            self.play_whole(ai);
                         }
                     } else {
                         self.cf_target = vi;
@@ -1525,7 +1697,7 @@ impl App {
             }
         });
         if let Some(ai) = menu_play {
-            self.play_album(ai, 0);
+            self.play_whole(ai);
         }
         if let Some(ai) = menu_edit {
             self.open_editor(ctx, ai, None, true);
@@ -1622,7 +1794,7 @@ impl App {
                 if playing_this {
                     self.toggle_pause();
                 } else {
-                    self.play_album(ai, 0);
+                    self.play_whole(ai);
                 }
             } else {
                 self.cf_target = vi;
@@ -1631,7 +1803,7 @@ impl App {
             self.cf_pos = self.cf_target as f32;
         }
         match menu {
-            Some((ai, true)) => self.play_album(ai, 0),
+            Some((ai, true)) => self.play_whole(ai),
             Some((ai, false)) => self.open_editor(ctx, ai, None, true),
             None => {}
         }
@@ -1696,6 +1868,9 @@ impl App {
         let mut play: Option<usize> = None;
         let mut edit: Option<usize> = None;
         let mut analyse = false;
+        // the widest time and key, so that these stand in columns
+        let time_w = widest(ui.painter(), theme::font(13.0), ids.iter().map(|&i| fmt_time(self.tracks[i].secs as f32)));
+        let key_w = widest(ui.painter(), theme::font(12.0), ids.iter().filter_map(|&i| Some(self.analysis.peek(&self.tracks[i])?.columns().1)));
         // its own scroll place for each album, so a newly picked one starts at its first song
         egui::ScrollArea::vertical().id_salt(("tracks", &self.albums[ai].key)).auto_shrink([false, false]).show(ui, |ui| {
             for (n, &ti) in ids.iter().enumerate() {
@@ -1718,7 +1893,10 @@ impl App {
                 // tempo and key, where there is room for them
                 let found = self.analysis.get(t).cloned();
                 if let Some(f) = found.as_ref().filter(|_| rect.width() > 380.0) {
-                    tr = p.text(pos2(tr.left() - 14.0, rect.center().y), Align2::RIGHT_CENTER, f.short(), theme::font(12.0), dim().gamma_multiply(0.85));
+                    let (bpm, key) = f.columns();
+                    let (key_x, y, col) = (rect.right() - 6.0 - time_w - 16.0 - key_w, rect.center().y, dim().gamma_multiply(0.85));
+                    p.text(pos2(key_x, y), Align2::LEFT_CENTER, key, theme::font(12.0), col);
+                    tr = p.text(pos2(key_x - 14.0, y), Align2::RIGHT_CENTER, format!("{bpm} BPM"), theme::font(12.0), col);
                 }
                 let x = rect.left() + 30.0;
                 elided(p, pos2(x, rect.center().y), &t.title, theme::ts(14.0), col, tr.left() - 8.0 - x);
@@ -1766,6 +1944,10 @@ impl App {
                 (a, b, 0.0)
             }
             Some(t) => (t.title.clone(), t.artist.clone(), t.secs as f32),
+            None if self.resume.is_some() && self.status.is_empty() && !self.queue.is_empty() => {
+                let t = &self.queue[self.qi];
+                (t.title.clone(), t.artist.clone(), t.secs as f32)
+            }
             None => (
                 if self.status.is_empty() { "Nothing playing".to_string() } else { self.status.clone() },
                 String::new(),
@@ -1815,7 +1997,7 @@ impl App {
         }
 
         // seek bar
-        let pos = self.audio.pos();
+        let pos = self.resume.filter(|_| cur.is_none()).unwrap_or_else(|| self.audio.pos());
         let frac = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) } else { 0.0 };
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(fmt_time(pos)).small().color(dim()));
@@ -1835,7 +2017,9 @@ impl App {
             }
             if resp.drag_stopped() || resp.clicked() {
                 if let Some(f) = self.seek_drag.take() {
-                    if dur > 0.0 {
+                    if cur.is_none() && self.resume.is_some() {
+                        self.resume = Some(f * dur);
+                    } else if dur > 0.0 {
                         self.audio.seek(f * dur);
                     }
                 }
@@ -1845,8 +2029,13 @@ impl App {
 
         // shuffle / repeat / volume
         ui.horizontal(|ui| {
-            if icon_button(ui, Icon::Shuffle, false, false).on_hover_text("Shuffle the whole library").clicked() {
-                self.shuffle_all();
+            let (sic, tip) = match self.cfg.shuffle {
+                1 => (Icon::Shuffle, "Shuffle: the whole library (S)"),
+                2 => (Icon::ShuffleAlbum, "Shuffle: this album (S)"),
+                _ => (Icon::Shuffle, "Shuffle: off (S)"),
+            };
+            if icon_button(ui, sic, false, self.cfg.shuffle != 0).on_hover_text(tip).clicked() {
+                self.set_shuffle((self.cfg.shuffle + 1) % 3);
             }
             let (ric, tip) = match self.cfg.repeat {
                 1 => (Icon::Repeat, "Repeat: all"),
@@ -2019,7 +2208,7 @@ impl App {
                     self.update_section(ui, ctx);
                     ui.add_space(12.0);
                     ui.label(egui::RichText::new("Keys").strong());
-                    ui.label(egui::RichText::new("Space  play / pause\nLeft / Right  browse albums, or tune the radio\nEnter  play album\nUp / Down  volume\nL  library\nM  mosaic\nV  visualiser\nF11  visualiser on the whole screen\nR  radio\nF  save the station").color(dim()));
+                    ui.label(egui::RichText::new("Space  play / pause\nLeft / Right  browse albums, or tune the radio\nEnter  play album\nCtrl + Left / Right  last or next song\nUp / Down  volume\nCtrl + F  search\nS  shuffle: library, album, off\nL  library\nM  mosaic\nV  visualiser\nF11  visualiser on the whole screen\nR  radio\nF  save the station").color(dim()));
                     });
                 }
             }));
@@ -2507,6 +2696,7 @@ enum Icon {
     Pause,
     Next,
     Shuffle,
+    ShuffleAlbum,
     Repeat,
     RepeatOne,
     Gear,
@@ -2528,7 +2718,7 @@ enum Icon {
 fn icon_size(icon: Icon, big: bool) -> egui::Vec2 {
     match icon {
         Icon::Gear | Icon::ViewArt | Icon::ViewFlow | Icon::Mosaic | Icon::Collapse | Icon::Expand | Icon::Close | Icon::Library | Icon::List | Icon::Visual | Icon::Radio | Icon::Star(_) => vec2(34.0, 30.0),
-        Icon::Shuffle | Icon::Repeat | Icon::RepeatOne => vec2(42.0, 30.0),
+        Icon::Shuffle | Icon::ShuffleAlbum | Icon::Repeat | Icon::RepeatOne => vec2(42.0, 30.0),
         _ if big => vec2(50.0, 38.0),
         _ => vec2(40.0, 34.0),
     }
@@ -2580,6 +2770,7 @@ fn paint_icon_button(p: &egui::Painter, rect: Rect, resp: &Response, icon: Icon,
         Icon::Play | Icon::Pause => 0.82,
         Icon::Prev | Icon::Next => 0.74,
         Icon::Shuffle | Icon::Repeat | Icon::RepeatOne => 0.8,
+        Icon::ShuffleAlbum => 0.74,
         _ => 0.86,
     };
     let v = |x: f32, y: f32| vec2(x * k, y * k);
@@ -2613,8 +2804,15 @@ fn paint_icon_button(p: &egui::Painter, rect: Rect, resp: &Response, icon: Icon,
             p.add(tri(2.5, -1.0, 10.0));
             p.rect_filled(Rect::from_center_size(pt(-6.5, 0.0), v(3.0, 12.0)), 1.5 * k, col);
         }
-        Icon::Shuffle => {
+        Icon::Shuffle | Icon::ShuffleAlbum => {
             let st = Stroke::new(w, col);
+            // moved over for the little record that stands for the album
+            let dx = if icon == Icon::ShuffleAlbum { -8.0 } else { 0.0 };
+            if dx != 0.0 {
+                p.circle_stroke(pt(12.0, 0.0), 5.0 * k, Stroke::new(w * 0.9, col));
+                p.circle_filled(pt(12.0, 0.0), 1.6 * k, col);
+            }
+            let pt = |x: f32, y: f32| pt(x + dx, y);
             let b = |pts: [Pos2; 4]| {
                 p.add(egui::epaint::CubicBezierShape::from_points_stroke(pts, false, Color32::TRANSPARENT, st));
             };
@@ -2770,6 +2968,7 @@ impl App {
             3 if from != 3 => {
                 self.show_settings = false;
                 self.eq_open = false;
+                self.lib.find.clear();
                 ctx.send_viewport_cmd(C::MinInnerSize(LIBRARY_MIN));
                 resize_on_screen(ctx, vec2(self.cfg.lib_size[0], self.cfg.lib_size[1]).max(LIBRARY_MIN));
             }
@@ -2936,7 +3135,7 @@ impl App {
         if n > 0 && !self.cfg.vis && !self.cfg.radio.on {
             self.cf_target = self.cf_target.min(n - 1);
             self.cf_pos = self.cf_target as f32;
-            self.ensure_covers();
+            self.ensure_covers(0);
         }
         let side = full.width().min(full.height());
         // the visualiser fills a small player window whatever its shape
@@ -2945,9 +3144,11 @@ impl App {
         if !docked {
             win::round_mini(self.cfg.vis && !theme::pixel());
         }
+        let hovered = ctx.pointer_hover_pos().map(|p| full.contains(p)).unwrap_or(false) || ctx.dragged_id().is_some() || std::env::var("VIBES_HOVER").is_ok();
+        let a = ctx.animate_bool_with_time(egui::Id::new("mini_hover"), hovered, 0.16);
         match self.view.get(self.cf_target).copied() {
             _ if self.cfg.vis => self.vis_paint(ui, ctx, rect, corner),
-            _ if self.cfg.radio.on => self.radio_face(ui, ctx, rect, corner),
+            _ if self.cfg.radio.on => self.radio_face(ui, ctx, rect, corner, 1.0 - a),
             Some(ai) => {
                 let (tex, solid) = match self.tex_for(ai) {
                     Some(t) => (t, None),
@@ -2962,14 +3163,12 @@ impl App {
         }
 
         // hover overlay
-        let hovered = ctx.pointer_hover_pos().map(|p| full.contains(p)).unwrap_or(false) || ctx.dragged_id().is_some() || std::env::var("VIBES_HOVER").is_ok();
-        let a = ctx.animate_bool_with_time(egui::Id::new("mini_hover"), hovered, 0.16);
         let mut act: Option<u8> = None;
         if a == 0.0 || resp.clicked() {
             self.mini_vol = false;
         }
         if a > 0.0 {
-            ui.painter().rect_filled(rect, corner, Color32::from_black_alpha((if self.cfg.radio.on && !self.cfg.vis { 185.0 } else { 125.0 } * a) as u8));
+            ui.painter().rect_filled(rect, corner, Color32::from_black_alpha((125.0 * a) as u8));
             let (title, sub) = self.now_text();
             let dur = self.queue.get(self.qi).filter(|_| self.audio.has_track() && !self.cfg.radio.on).map_or(0.0, |t| t.secs as f32);
             let playing = self.sounding();
@@ -3098,15 +3297,7 @@ impl App {
                 self.vis_named = None;
             }
             if self.cfg.vis {
-                ui.menu_button("Style", |ui| {
-                    for (i, s) in visual::STYLES.iter().enumerate() {
-                        if ui.selectable_label(self.cfg.vis_style == i as u8, *s).clicked() {
-                            self.cfg.vis_style = i as u8;
-                            self.vis_named = None;
-                            ui.close();
-                        }
-                    }
-                });
+                ui.menu_button("Style", |ui| self.vis_styles(ui));
             }
             let mut on = self.cfg.radio.on;
             if ui.checkbox(&mut on, "Internet radio").changed() {
@@ -3192,6 +3383,10 @@ impl App {
             }
             // VIBES_EQ=1: the equaliser
             self.eq_open |= std::env::var("VIBES_EQ").is_ok();
+            // VIBES_AUTO=n: the visualiser changes by itself (visual::EVERY)
+            if let Some(n) = std::env::var("VIBES_AUTO").ok().and_then(|v| v.parse().ok()) {
+                self.cfg.vis_auto = n;
+            }
             // VIBES_VIS=n: the visualiser in its nth style (VIBES_VIS_FULL=1 on the whole screen)
             if let Some(n) = std::env::var("VIBES_VIS").ok().and_then(|v| v.parse().ok()) {
                 (self.cfg.vis, self.cfg.vis_style) = (true, n);
@@ -3209,7 +3404,10 @@ impl App {
             if let Some(n) = std::env::var("VIBES_PLAY_AT").ok().and_then(|v| v.parse::<usize>().ok()) {
                 if let Some(&ai) = self.view.get(n) {
                     self.user_volume(0.0);
-                    self.play_album(ai, 0);
+                    if let Some(m) = std::env::var("VIBES_SHUFFLE").ok().and_then(|v| v.parse().ok()) {
+                        self.cfg.shuffle = m;
+                    }
+                    self.play_whole(ai);
                     self.cf_target = 0;
                     self.idle_since = ctx.input(|i| i.time);
                 }
@@ -3220,6 +3418,17 @@ impl App {
             if let Some((b, s)) = std::env::var("VIBES_GEN").ok().and_then(|v| v.split_once(',').map(|(b, s)| (b.parse().unwrap_or(0), s.parse().unwrap_or(0)))) {
                 for a in &self.albums {
                     self.cfg.case_gen.insert(a.key.clone(), [b, s]);
+                }
+            }
+            // VIBES_FIND=words: typed in the library's search box
+            if let Ok(v) = std::env::var("VIBES_FIND") {
+                self.lib.find = v;
+            }
+            // VIBES_BOOKLET=picture|picture: pages for the booklet of the first album in the library
+            if let Ok(v) = std::env::var("VIBES_BOOKLET") {
+                self.lib_prepare_pub();
+                if let Some(&ai) = self.lib.order.first() {
+                    let _ = self.add_booklet_pages(ai, &v.split('|').map(PathBuf::from).collect::<Vec<_>>());
                 }
             }
             // VIBES_FMT=0,1,2: formats given to the albums in turn (CD, cassette, vinyl)
@@ -3376,6 +3585,13 @@ impl App {
         let asked = ctx.data(|d| d.get_temp::<bool>(egui::Id::new("dev_shot")).unwrap_or(false));
         if now > delay && !asked {
             ctx.data_mut(|d| d.insert_temp(egui::Id::new("dev_shot"), true));
+            // VIBES_SAY=1: what is queued and which curve is on, in words
+            if std::env::var("VIBES_SAY").is_ok() {
+                eprintln!("SAY shuffle {} at {}/{} pos {:.1} resume {:?} paused {} eq {:?} for {:?}", self.cfg.shuffle, self.qi, self.queue.len(), self.audio.pos(), self.resume, self.audio.is_paused(), self.eq.g, self.radio.eq_for.as_ref().map(|s| &s.name));
+                for t in self.queue.iter().take(12) {
+                    eprintln!("SAY   {} - {}", t.album, t.title);
+                }
+            }
             let ctx2 = ctx.clone();
             ctx.request_screenshot(move |img| {
                 let [w, h] = img.size();
@@ -3397,6 +3613,9 @@ impl eframe::App for App {
         self.watch_folders(ctx);
         self.poll_backup(ctx);
         self.tick_tray(ctx);
+        self.tick_keys(ctx);
+        // here, not where things are drawn: the radio also tunes while the window is minimised
+        self.radio_tick(ctx);
         self.poll_demo(ctx);
         self.poll_covers(ctx);
         self.poll_save();
@@ -3435,7 +3654,6 @@ impl eframe::App for App {
 
 
         theme::note_scale(&ctx);
-        self.radio_tick(&ctx);
         self.update_tint(&ctx);
         let vis = self.vis_full || (self.cfg.vis && self.cfg.view != 3 && !self.show_settings);
         self.audio.eq.set_tap(vis || (self.eq_open && self.cfg.view != 2 && !self.show_settings));
@@ -3498,6 +3716,19 @@ impl eframe::App for App {
             if settled && (win.x < LIBRARY_MIN.x - 1.0 || win.y < LIBRARY_MIN.y - 1.0) && !ctx.input(|i| i.pointer.any_down()) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(win.max(LIBRARY_MIN)));
             }
+            if self.eq_open && win.y < 620.0 {
+                // no room for both: the shelves come back when it closes
+                egui::CentralPanel::default().frame(glass_frame(16).inner_margin(egui::Margin::symmetric(10, 8))).show_inside(ui, |ui| self.eq_panel(ui, &ctx));
+                self.dev_hooks(&ctx);
+                return;
+            }
+            if self.eq_open {
+                egui::Panel::bottom("lib_eq")
+                    .frame(glass_frame(16).inner_margin(egui::Margin::symmetric(10, 8)))
+                    .show_separator_line(false)
+                    .exact_size((win.y * 0.4).clamp(190.0, 270.0))
+                    .show_inside(ui, |ui| self.eq_panel(ui, &ctx));
+            }
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 6)))
                 .show_inside(ui, |ui| self.library_view(ui, &ctx));
@@ -3520,6 +3751,8 @@ impl eframe::App for App {
                 .size_range(40.0..=600.0)
                 .show_inside(ui, |ui| {
                     ui.set_opacity(list_t);
+                    // or it shrinks round a list that is still empty, and stays that way
+                    ui.set_min_height(ui.available_height());
                     if self.cfg.radio.on { self.station_list(ui, &ctx) } else { self.track_list(ui, &ctx) }
                 });
         }
@@ -3577,21 +3810,36 @@ impl eframe::App for App {
     /// For trying things out: VIBES_DRAG=x0,y0,x1,y1,t presses at the first point t seconds in,
     /// drags to the second over half a second and lets go.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
-        // VIBES_KEY=t,Delete or t,CtrlZ presses that key t seconds in
-        if let (Some(time), Ok(k)) = (raw.time, std::env::var("VIBES_KEY")) {
-            if let Some((t, name)) = k.split_once(',') {
-                let t: f64 = t.parse().unwrap_or(0.0);
-                let id = egui::Id::new("dev_key");
-                if time >= t && !_ctx.data(|d| d.get_temp::<bool>(id).unwrap_or(false)) {
-                    _ctx.data_mut(|d| d.insert_temp(id, true));
-                    let (key, modifiers) = if name == "CtrlZ" { (egui::Key::Z, egui::Modifiers::COMMAND) } else { (egui::Key::Delete, egui::Modifiers::NONE) };
-                    raw.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
-                }
-                if time < t + 1.0 {
-                    _ctx.request_repaint();
+        // VIBES_KEY=t,Delete;t,Ctrl+Z presses those keys t seconds in, VIBES_CLICK=t,x,y;t,x,y clicks there
+        let due = |id: egui::Id, t: f64| {
+            let now = raw.time.unwrap_or(0.0);
+            if now < t + 1.0 {
+                _ctx.request_repaint();
+            }
+            now >= t && !_ctx.data_mut(|d| std::mem::replace(d.get_temp_mut_or(id, false), true))
+        };
+        let mut made = vec![];
+        for (i, k) in std::env::var("VIBES_KEY").unwrap_or_default().split(';').enumerate() {
+            let Some((t, name)) = k.split_once(',') else { continue };
+            if due(egui::Id::new(("dev_key", i)), t.parse().unwrap_or(0.0)) {
+                let (name, modifiers) = name.strip_prefix("Ctrl+").map_or((name, egui::Modifiers::NONE), |n| (n, egui::Modifiers { ctrl: true, command: true, ..Default::default() }));
+                if let Some(key) = egui::Key::from_name(name) {
+                    made.push(egui::Event::ModifiersChanged(modifiers));
+                    made.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
                 }
             }
         }
+        for (i, c) in std::env::var("VIBES_CLICK").unwrap_or_default().split(';').enumerate() {
+            let n: Vec<f32> = c.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+            let &[t, x, y] = &n[..] else { continue };
+            let pos = pos2(x, y);
+            for (step, after) in [0.0, 0.15, 0.25].into_iter().enumerate() {
+                if due(egui::Id::new(("dev_click", i, step)), t as f64 + after) {
+                    made.push(if step == 0 { egui::Event::PointerMoved(pos) } else { egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: step == 1, modifiers: egui::Modifiers::NONE } });
+                }
+            }
+        }
+        raw.events.extend(made);
         let Some(v) = std::env::var("VIBES_DRAG").ok() else { return };
         let n: Vec<f32> = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
         let (Some(time), &[x0, y0, x1, y1, t]) = (raw.time, &n[..]) else { return };
@@ -3609,7 +3857,8 @@ impl eframe::App for App {
             raw.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers });
             _ctx.data_mut(|d| d.insert_temp(id, 1u8));
         }
-        if state == 1 && since >= 1.0 {
+        // staying in one place makes it a click
+        if state == 1 && since >= if (x0, y0) == (x1, y1) { 0.1 } else { 1.0 } {
             raw.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers });
             _ctx.data_mut(|d| d.insert_temp(id, 2u8));
         }
@@ -3620,6 +3869,10 @@ impl eframe::App for App {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         self.cfg.last_album = self.current_album_key().unwrap_or_default();
+        self.cfg.resume = self.queue.get(self.qi).and_then(|t| {
+            let at = if self.audio.has_track() { Some(self.audio.pos()) } else { self.resume };
+            Some((t.path.clone(), at?))
+        });
         eframe::set_value(storage, "cfg", &self.cfg);
     }
 
@@ -3631,6 +3884,22 @@ impl eframe::App for App {
     fn clear_color(&self, _v: &egui::Visuals) -> [f32; 4] {
         [0.0, 0.0, 0.0, 0.0]
     }
+}
+
+/// Whether to ask the graphics driver for smooth edges. One that can't do it stops the app before
+/// its window is there, so a note is left until the first picture is drawn: found again at the
+/// next start, this version goes without.
+fn smooth_start() -> bool {
+    let Some(f) = smooth_note() else { return false };
+    if std::fs::read_to_string(&f).is_ok_and(|v| v == env!("CARGO_PKG_VERSION")) {
+        return false;
+    }
+    let _ = f.parent().map(std::fs::create_dir_all);
+    std::fs::write(&f, env!("CARGO_PKG_VERSION")).is_ok()
+}
+
+fn smooth_note() -> Option<PathBuf> {
+    data::data_dir().map(|d| d.join("starting.txt"))
 }
 
 fn main() -> eframe::Result {
@@ -3648,6 +3917,8 @@ fn main() -> eframe::Result {
     #[cfg(target_os = "macos")]
     let viewport = viewport.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);
     let opts = eframe::NativeOptions {
+        // smooth edges on everything drawn at an angle
+        multisampling: if smooth_start() { 4 } else { 0 },
         // settings live in the data folder, wherever that was put
         persistence_path: data::data_dir().map(|d| d.join("app.ron")),
         viewport,

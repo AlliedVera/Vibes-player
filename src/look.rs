@@ -134,19 +134,6 @@ impl App {
             });
 
             ui.add_space(8.0);
-            ui.label(egui::RichText::new("Visualiser").strong());
-            ui.horizontal_wrapped(|ui| {
-                for (i, s) in visual::STYLES.iter().enumerate() {
-                    if glass_button(ui, s, self.cfg.vis_style == i as u8).clicked() {
-                        self.cfg.vis_style = i as u8;
-                        self.vis_named = None;
-                    }
-                }
-            });
-            ui.checkbox(&mut self.cfg.vis, "Show it in the player and the tiny window (V)");
-            ui.label(egui::RichText::new("The wheel changes the style, F11 or a double click fills the screen").small().color(dim()));
-
-            ui.add_space(8.0);
             ui.label(egui::RichText::new("Radio").strong());
             ui.checkbox(&mut self.cfg.radio.hiss, "Static between stations");
             ui.add_space(6.0);

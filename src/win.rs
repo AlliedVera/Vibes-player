@@ -123,6 +123,11 @@ pub fn attach(window: &impl HasWindowHandle) {
     }
 }
 
+/// Our window, 0 before it is there.
+pub fn hwnd() -> isize {
+    HWND.load(Ordering::Relaxed)
+}
+
 pub fn set_mini(on: bool) {
     MINI.store(on, Ordering::Relaxed);
     let hwnd = HWND.load(Ordering::Relaxed);

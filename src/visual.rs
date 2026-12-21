@@ -4,10 +4,21 @@
 use super::*;
 use std::f32::consts::{PI, TAU};
 
-pub const STYLES: [&str; 8] = ["Record", "Skyline", "Ripples", "Tiles", "Tunnel", "Wave", "Lights", "Stars"];
+pub const STYLES: [&str; 14] =
+    ["Record", "Skyline", "Ripples", "Tiles", "Tunnel", "Wave", "Lights", "Stars", "Gallery", "Cube", "Kaleidoscope", "Ridges", "Shatter", "Slices"];
+
+/// The one with covers from all over the library.
+const GALLERY: u8 = 8;
+
+/// How often the style can change by itself (`Config::vis_auto`), with the seconds between.
+pub const EVERY: [(&str, f32); 5] = [("Off", 0.0), ("Every 15 seconds", 15.0), ("Every 30 seconds", 30.0), ("Every minute", 60.0), ("With every song", 0.0)];
+const BY_SONG: u8 = 4;
 
 const BANDS: usize = 48;
 const WAVE: usize = 256;
+/// ridges on screen, and the seconds between two of them
+const ROWS: usize = 22;
+const ROW_EVERY: f32 = 0.085;
 
 pub struct Vis {
     /// loudness of each band from the bass up, 0 to 1, rising fast and falling slowly
@@ -29,6 +40,19 @@ pub struct Vis {
     past_t: f32,
     stars: Vec<Star>,
     seed: u32,
+    /// the beat with its jump rounded off, for things that fly apart
+    burst: f32,
+    /// the bands over the last few seconds, newest first, and how far the next row is
+    rows: std::collections::VecDeque<[f32; BANDS]>,
+    row_t: f32,
+    /// the style on screen, the one it takes over from, and how far that has got
+    shown: Option<u8>,
+    old: u8,
+    fade: f32,
+    /// how long this style has been on, what was playing, and the styles still to come round
+    since: f32,
+    song: String,
+    bag: Vec<u8>,
 }
 
 struct Star {
@@ -54,7 +78,16 @@ impl Default for Vis {
             past: std::iter::repeat_n(0.0, 64).collect(),
             past_t: 0.0,
             stars: vec![],
-            seed: 0x9E37_79B9,
+            seed: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.subsec_nanos() | 1),
+            burst: 0.0,
+            rows: std::iter::repeat_n([0.0; BANDS], ROWS + 1).collect(),
+            row_t: 0.0,
+            shown: None,
+            old: 0,
+            fade: 1.0,
+            since: 0.0,
+            song: String::new(),
+            bag: vec![],
         }
     }
 }
@@ -171,6 +204,13 @@ impl Vis {
             self.past.pop_back();
             self.past.push_front(self.bass);
         }
+        self.burst += (self.beat - self.burst) * (1.0 - (-dt * if self.beat > self.burst { 26.0 } else { 7.0 }).exp());
+        self.row_t += dt / ROW_EVERY;
+        while self.row_t >= 1.0 {
+            self.row_t -= 1.0;
+            self.rows.pop_back();
+            self.rows.push_front(self.bands);
+        }
         // stars: a steady few, and a burst on every beat
         for s in &mut self.stars {
             s.dist += dt * s.speed * (0.25 + s.dist) * (0.6 + 2.4 * loud + self.beat);
@@ -199,7 +239,55 @@ impl Vis {
         self.past[i] + (self.past[i + 1] - self.past[i]) * x.fract()
     }
 
-    pub fn paint(&self, p: &egui::Painter, r: Rect, style: u8, art: Art) {
+    /// The style to change to by itself, once it is time: on a beat if one comes soon.
+    fn next(&mut self, auto: u8, song: &str, playing: bool, now: u8, dt: f32) -> Option<u8> {
+        let new_song = self.song != song;
+        if new_song {
+            self.song = song.to_string();
+        }
+        if auto == 0 || !playing {
+            return None;
+        }
+        self.since += dt;
+        let due = if auto == BY_SONG {
+            // not for the first one: that is what was picked
+            new_song && self.since > 2.0
+        } else {
+            let wait = EVERY[auto as usize % EVERY.len()].1;
+            self.since >= wait && (self.beat > 0.5 || self.since >= wait + 2.5)
+        };
+        if !due {
+            return None;
+        }
+        self.since = 0.0;
+        // every style comes round once before any comes again
+        if self.bag.is_empty() {
+            self.bag = (0..STYLES.len() as u8).collect();
+            for i in (1..self.bag.len()).rev() {
+                let j = (self.rand() * (i + 1) as f32) as usize;
+                self.bag.swap(i, j);
+            }
+        }
+        self.bag.retain(|s| *s != now);
+        self.bag.pop()
+    }
+
+    /// Draws the style, over the last one while it takes over from it.
+    fn paint_on(&mut self, p: &egui::Painter, r: Rect, style: u8, art: Art, covers: &[(TextureId, Option<Color32>)], dt: f32) {
+        match self.shown {
+            Some(s) if s != style => (self.old, self.shown, self.fade, self.since) = (s, Some(style), 0.0, 0.0),
+            None => self.shown = Some(style),
+            _ => self.fade = (self.fade + dt / 0.7).min(1.0),
+        }
+        if self.fade < 1.0 {
+            self.paint(p, r, self.old, art, covers);
+        }
+        let mut p = p.clone();
+        p.multiply_opacity(self.fade * self.fade * (3.0 - 2.0 * self.fade));
+        self.paint(&p, r, style, art, covers);
+    }
+
+    pub fn paint(&self, p: &egui::Painter, r: Rect, style: u8, art: Art, covers: &[(TextureId, Option<Color32>)]) {
         let p = &p.with_clip_rect(p.clip_rect().intersect(r));
         match style {
             0 => self.record(p, r, art),
@@ -209,7 +297,13 @@ impl Vis {
             4 => self.tunnel(p, r, art),
             5 => self.wave(p, r, art),
             6 => self.lights(p, r, art),
-            _ => self.starfield(p, r, art),
+            7 => self.starfield(p, r, art),
+            GALLERY => self.gallery(p, r, art, covers),
+            9 => self.cube(p, r, art),
+            10 => self.kaleidoscope(p, r, art),
+            11 => self.ridges(p, r, art),
+            12 => self.shatter(p, r, art),
+            _ => self.slices(p, r, art),
         }
     }
 
@@ -453,6 +547,280 @@ impl Vis {
         }
         quad(p, c, s, tilt, art.tex, art.solid.unwrap_or(Color32::WHITE));
     }
+
+    /// Rows of covers from the library drifting past, each lit by its own part of the sound, with
+    /// the one that is playing in front.
+    fn gallery(&self, p: &egui::Painter, r: Rect, art: Art, covers: &[(TextureId, Option<Color32>)]) {
+        p.rect_filled(r, art.radius, Color32::BLACK);
+        let one = [(art.tex, art.solid)];
+        let covers = if covers.is_empty() { &one[..] } else { covers };
+        let side = r.width().min(r.height());
+        let cell = (side * 0.30).max(r.width() / 12.0);
+        let tilt = -0.14f32;
+        let (sin, cos) = tilt.sin_cos();
+        let n_rows = ((r.height() * cos + r.width() * sin.abs()) / cell / 2.0).ceil() as i32;
+        let half = ((r.width() * cos + r.height() * sin.abs()) / cell / 2.0).ceil() as i32 + 1;
+        for y in -n_rows..=n_rows {
+            let way = if y.rem_euclid(2) == 0 { 1.0 } else { -1.0 };
+            let along = way * self.turn * 0.32 + y as f32 * 0.37;
+            let first = along.floor() as i32;
+            for x in -half..=half {
+                // a cover keeps its number while it drifts across
+                let k = x - first;
+                let at = vec2(x as f32 + along - first as f32, y as f32) * cell;
+                let c = r.center() + vec2(at.x * cos - at.y * sin, at.x * sin + at.y * cos);
+                let pick = (k * 5 + y * 7).rem_euclid(covers.len() as i32) as usize;
+                let (tex, solid) = covers[pick];
+                let v = self.at(((k * 13 + y * 29).rem_euclid(BANDS as i32)) as f32 / BANDS as f32 * 0.9);
+                let light = 0.20 + 0.62 * v + 0.10 * self.beat;
+                let col = solid.unwrap_or(Color32::WHITE).gamma_multiply(light.min(1.0)).to_opaque();
+                quad(p, c, cell * (0.86 + 0.12 * v), tilt, tex, col);
+            }
+        }
+        let s = side * (0.42 + 0.035 * self.beat + 0.02 * self.bass);
+        let m = Rect::from_center_size(r.center(), Vec2::splat(s));
+        p.add(egui::epaint::RectShape::filled(m.expand(side * 0.03), side * 0.05, Color32::from_black_alpha(190)).with_blur_width(side * 0.09));
+        for k in 1..=3 {
+            quad(p, r.center(), s * (1.0 + 0.035 * k as f32), 0.0, art.tex, accent_bright().gamma_multiply(0.10 + 0.22 * self.beat));
+        }
+        quad(p, r.center(), s, 0.0, art.tex, art.solid.unwrap_or(Color32::WHITE));
+    }
+
+    /// The cover on every side of a turning block, over a ring of light.
+    fn cube(&self, p: &egui::Painter, r: Rect, art: Art) {
+        self.backdrop(p, r, art, 0.75);
+        let side = r.width().min(r.height());
+        let c = r.center() - vec2(0.0, side * 0.03);
+        let col = accent_bright();
+        // the ring lies flat under it, the bass at the front
+        let ring = r.center() + vec2(0.0, side * 0.27);
+        const N: usize = 56;
+        for i in 0..N {
+            let a = i as f32 / N as f32 * TAU;
+            let v = self.at((a.sin() * -0.5 + 0.5) * 0.9);
+            let foot = ring + vec2(a.cos() * side * 0.43, a.sin() * side * 0.125);
+            let near = 0.55 + 0.45 * a.sin();
+            p.line_segment([foot, foot - vec2(0.0, side * (0.006 + 0.13 * v))], Stroke::new((side * 0.009 * (0.6 + 0.6 * near)).max(1.2), shelf::mix(col, Color32::WHITE, v * 0.4).gamma_multiply(0.35 + 0.65 * near)));
+        }
+        let (ay, ax) = (self.turn * 0.8, 0.42 + (self.turn * 0.37).sin() * 0.22);
+        let size = side * (0.215 + 0.022 * self.burst + 0.012 * self.bass);
+        let (sy, cy) = ay.sin_cos();
+        let (sx, cx) = ax.sin_cos();
+        let turned = |v: [f32; 3]| -> [f32; 3] {
+            let (x, z) = (v[0] * cy + v[2] * sy, v[2] * cy - v[0] * sy);
+            [x, v[1] * cx - z * sx, v[1] * sx + z * cx]
+        };
+        // the eye is four half-sides away
+        const EYE: f32 = 4.6;
+        let place = |v: [f32; 3]| {
+            let [x, y, z] = turned(v);
+            c + vec2(x, y) * size * EYE / (EYE - z)
+        };
+        // each side: where its middle is, and the ways across and down it
+        const SIDES: [([f32; 3], [f32; 3], [f32; 3]); 6] = [
+            ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            ([0.0, 0.0, -1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            ([1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]),
+            ([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+            ([0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]),
+        ];
+        let tone = art.solid.unwrap_or(Color32::WHITE);
+        for (mid, across, down) in SIDES {
+            let n = turned(mid);
+            // facing away, seen from where the eye is
+            if n[2] * EYE <= 1.0 {
+                continue;
+            }
+            let light = (0.36 + 0.60 * n[2].max(0.0) - 0.16 * n[1] + 0.12 * self.beat).clamp(0.0, 1.0);
+            grid(p, 8, art.tex, uv(0.018), tone.gamma_multiply(light).to_opaque(), |u, v| {
+                let (a, b) = (u * 2.0 - 1.0, v * 2.0 - 1.0);
+                place(std::array::from_fn(|i| mid[i] + across[i] * a + down[i] * b))
+            });
+        }
+    }
+
+    /// A piece of the cover between mirrors.
+    fn kaleidoscope(&self, p: &egui::Painter, r: Rect, art: Art) {
+        // shows where the cover's rounded corners meet
+        self.backdrop(p, r, art, 1.5);
+        const WEDGES: usize = 12;
+        const RINGS: usize = 24;
+        const STEPS: usize = 5;
+        let far = r.size().length() / 2.0;
+        let t = self.turn;
+        // the piece wanders over the cover and turns
+        let from = vec2(0.5 + 0.30 * (t * 0.31).cos(), 0.5 + 0.30 * (t * 0.43).sin());
+        let tone = art.solid.unwrap_or(Color32::WHITE);
+        let slice = TAU / WEDGES as f32;
+        let mut m = egui::Mesh::with_texture(art.tex);
+        for w in 0..WEDGES {
+            let base = m.vertices.len() as u32;
+            for k in 0..=RINGS {
+                let d = k as f32 / RINGS as f32;
+                // rings of light run outwards with the bass, and it breathes
+                let glow = self.ago(d * 0.5);
+                // past the cover's edge it goes on mirrored
+                let reach = 1.35 * d * (1.0 - 0.14 * glow);
+                for s in 0..=STEPS {
+                    let f = s as f32 / STEPS as f32;
+                    let a = (w as f32 + f) * slice + t * 0.12;
+                    let mirrored = if w % 2 == 0 { f } else { 1.0 - f };
+                    let ta = mirrored * slice + t * 0.21;
+                    let light = (0.50 + 0.40 * glow + 0.30 * self.at(d * 0.8) + 0.12 * self.beat) * (1.0 - 0.35 * d);
+                    m.vertices.push(egui::epaint::Vertex {
+                        pos: r.center() + vec2(a.cos(), a.sin()) * d * far * 1.02,
+                        uv: (from + vec2(ta.cos(), ta.sin()) * reach).to_pos2(),
+                        color: bright(tone, light),
+                    });
+                    if k > 0 && s > 0 {
+                        let i = base + (k * (STEPS + 1) + s) as u32;
+                        let up = i - (STEPS as u32 + 1);
+                        m.indices.extend_from_slice(&[up - 1, up, i, up - 1, i, i - 1]);
+                    }
+                }
+            }
+        }
+        p.add(Shape::mesh(m));
+    }
+
+    /// The last seconds of the music as a range of hills, the cover printed over them.
+    fn ridges(&self, p: &egui::Painter, r: Rect, art: Art) {
+        self.backdrop(p, r, art, 0.35);
+        const N: usize = 64;
+        let col = accent_bright();
+        let tone = art.solid.unwrap_or(Color32::WHITE);
+        let (top, bottom) = (r.top() + r.height() * 0.30, r.bottom() + r.height() * 0.02);
+        // from the farthest to the nearest, which hides what is behind it
+        for k in (0..ROWS).rev() {
+            let t = 1.0 - ((k as f32 + self.row_t) / ROWS as f32).min(1.0);
+            let y = egui::lerp(top..=bottom, t * t * 0.55 + t * 0.45);
+            let wide = r.width() * (0.56 + 0.50 * t);
+            let tall = r.height() * (0.10 + 0.20 * t);
+            let row = &self.rows[k];
+            // rises out of the one before it, so nothing jumps at the front
+            let rise = if k == 0 { self.row_t } else { 1.0 };
+            let seen = (t * 5.0).min(1.0);
+            let mut m = egui::Mesh::with_texture(art.tex);
+            let mut line = Vec::with_capacity(N + 1);
+            for i in 0..=N {
+                let f = i as f32 / N as f32;
+                // the bass in the middle, the treble at both ends
+                let x = (2.0 * f - 1.0).abs() * (BANDS - 1) as f32 * 0.92;
+                let b = x as usize;
+                let v = row[b] + (row[(b + 1).min(BANDS - 1)] - row[b]) * x.fract();
+                let h = v * tall * rise * (f * PI).sin().powf(0.55);
+                let at = pos2(r.center().x + (f - 0.5) * wide, y - h);
+                line.push(at);
+                let light = (0.10 + 0.62 * t) * (0.55 + 0.45 * v);
+                let shade = bright(tone, light).gamma_multiply(seen);
+                let v0 = 0.04 + 0.86 * t;
+                let i = m.vertices.len() as u32;
+                m.vertices.push(egui::epaint::Vertex { pos: at, uv: pos2(0.03 + 0.94 * f, (v0 - 0.10 * v).max(0.02)), color: shade });
+                m.vertices.push(egui::epaint::Vertex { pos: pos2(at.x, y + r.height() * 0.10), uv: pos2(0.03 + 0.94 * f, (v0 + 0.06).min(0.98)), color: bright(tone, light * 0.35).gamma_multiply(seen) });
+                if i > 0 {
+                    m.indices.extend_from_slice(&[i - 2, i - 1, i, i - 1, i + 1, i]);
+                }
+            }
+            p.add(Shape::mesh(m));
+            p.add(Shape::line(line, Stroke::new((r.height() * 0.004 * (0.4 + t)).max(1.0), shelf::mix(col, Color32::WHITE, 0.25 * t).gamma_multiply(seen * (0.25 + 0.75 * t)))));
+        }
+    }
+
+    /// The cover breaking into splinters on every beat and coming together again.
+    fn shatter(&self, p: &egui::Painter, r: Rect, art: Art) {
+        self.backdrop(p, r, art, 0.6);
+        const N: usize = 7;
+        let side = r.width().min(r.height()) * 0.60;
+        let mid = N as f32 / 2.0;
+        // corners of the splinters, moved off their grid the same way every time
+        let noise = |x: usize, y: usize, k: u32| {
+            let h = (x as u32).wrapping_mul(374_761_393).wrapping_add((y as u32).wrapping_mul(668_265_263)).wrapping_add(k.wrapping_mul(2_147_483_647));
+            let h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+            ((h ^ (h >> 16)) & 0xffff) as f32 / 65535.0 * 2.0 - 1.0
+        };
+        let corner = |x: usize, y: usize| {
+            let inside = |v: usize| if v == 0 || v == N { 0.0 } else { 0.34 };
+            vec2(x as f32 + noise(x, y, 1) * inside(x), y as f32 + noise(x, y, 2) * inside(y))
+        };
+        let tone = art.solid.unwrap_or(Color32::WHITE);
+        let mut m = egui::Mesh::with_texture(art.tex);
+        for y in 0..N {
+            for x in 0..N {
+                let q = [corner(x, y), corner(x + 1, y), corner(x + 1, y + 1), corner(x, y + 1)];
+                for (half, tri) in [[q[0], q[1], q[2]], [q[0], q[2], q[3]]].into_iter().enumerate() {
+                    let c = (tri[0] + tri[1] + tri[2]) / 3.0;
+                    let k = 3 + half as u32 * 4;
+                    let out = c - Vec2::splat(mid);
+                    let v = self.at((out.length() / mid * 0.6).min(1.0));
+                    let far = self.burst * (0.55 + 0.45 * noise(x, y, k)) + v * 0.10;
+                    let fly = (out / mid * 1.5 + vec2(noise(x, y, k + 1), noise(x, y, k + 2)) * 0.9) * far;
+                    let (s, co) = (noise(x, y, k + 3) * far * 1.5).sin_cos();
+                    let light = 0.62 + 0.30 * v + 0.35 * far * noise(x, y, k).abs();
+                    let i = m.vertices.len() as u32;
+                    for q in tri {
+                        let d = (q - c) * (1.0 - 0.12 * far);
+                        let at = c + fly + vec2(d.x * co - d.y * s, d.x * s + d.y * co) - Vec2::splat(mid);
+                        m.vertices.push(egui::epaint::Vertex { pos: r.center() + at * side / N as f32, uv: pos2(0.02 + 0.96 * q.x / N as f32, 0.02 + 0.96 * q.y / N as f32), color: bright(tone, light) });
+                    }
+                    m.indices.extend_from_slice(&[i, i + 1, i + 2]);
+                }
+            }
+        }
+        p.add(Shape::mesh(m));
+    }
+
+    /// The cover in strips pulled sideways by the sound, its colours coming apart.
+    fn slices(&self, p: &egui::Painter, r: Rect, art: Art) {
+        self.backdrop(p, r, art, 0.45);
+        const N: usize = 34;
+        let side = r.width().min(r.height()) * 0.74;
+        let c = Rect::from_center_size(r.center(), Vec2::splat(side));
+        let tone = art.solid.unwrap_or(Color32::WHITE);
+        // light adds up: the three tints together are the cover again where they meet
+        let add = |c: [f32; 3], k: f32| {
+            let f = |v: u8, w: f32| (v as f32 * w * k).min(255.0) as u8;
+            Color32::from_rgba_premultiplied(f(tone.r(), c[0]), f(tone.g(), c[1]), f(tone.b(), c[2]), 0)
+        };
+        p.rect_filled(c, 0.0, Color32::from_black_alpha(150));
+        let h = side / N as f32;
+        for (tint, way) in [([1.0, 0.0, 0.0], 1.0f32), ([0.0, 1.0, 0.0], 0.0), ([0.0, 0.0, 1.0], -1.0)] {
+            let mut m = egui::Mesh::with_texture(art.tex);
+            for i in 0..N {
+                let t = i as f32 / N as f32;
+                let v = self.at(1.0 - t);
+                let pull = (self.turn * 2.6 + i as f32 * 1.9).sin() * v * v * 0.17;
+                let apart = way * (0.004 + 0.022 * self.burst + 0.03 * v * v);
+                let row = Rect::from_min_size(pos2(c.left() + (pull + apart) * side, c.top() + i as f32 * h), vec2(side, h * 0.93));
+                m.add_rect_with_uv(row, Rect::from_min_max(pos2(0.02, 0.02 + 0.96 * t), pos2(0.98, 0.02 + 0.96 * (t + 0.93 / N as f32))), add(tint, 0.72 + 0.40 * v));
+            }
+            p.add(Shape::mesh(m));
+        }
+    }
+}
+
+/// A colour with its light multiplied by `k`, still solid.
+fn bright(c: Color32, k: f32) -> Color32 {
+    let f = |v: u8| (v as f32 * k).clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(f(c.r()), f(c.g()), f(c.b()))
+}
+
+/// A picture over a patch that `at` places on screen (across and down, 0 to 1), in `n` by `n`
+/// pieces so perspective stays close to right.
+fn grid(p: &egui::Painter, n: usize, tex: TextureId, uv: Rect, col: Color32, at: impl Fn(f32, f32) -> Pos2) {
+    let mut m = egui::Mesh::with_texture(tex);
+    for y in 0..=n {
+        for x in 0..=n {
+            let (u, v) = (x as f32 / n as f32, y as f32 / n as f32);
+            m.vertices.push(egui::epaint::Vertex { pos: at(u, v), uv: uv.lerp_inside(vec2(u, v)), color: col });
+            if x > 0 && y > 0 {
+                let i = (y * (n + 1) + x) as u32;
+                let up = i - (n as u32 + 1);
+                m.indices.extend_from_slice(&[up - 1, up, i, up - 1, i, i - 1]);
+            }
+        }
+    }
+    p.add(Shape::mesh(m));
 }
 
 /// All of a cover but `cut` of its edges.
@@ -522,6 +890,17 @@ impl App {
         self.vis_named = None;
     }
 
+    /// Covers from all over the library, the same ones for as long as it doesn't change.
+    fn vis_covers(&mut self) -> Vec<(TextureId, Option<Color32>)> {
+        const MOST: usize = 24;
+        let n = self.view.len();
+        let pick: Vec<usize> = (0..n.min(MOST)).map(|i| self.view[i * n / n.min(MOST)]).collect();
+        for &ai in &pick {
+            self.want_cover(ai);
+        }
+        pick.into_iter().map(|ai| self.cover_of(ai)).collect()
+    }
+
     /// Draws the visualiser over `r` and keeps it moving.
     pub(super) fn vis_paint(&mut self, ui: &Ui, ctx: &egui::Context, r: Rect, radius: f32) {
         let dt = ctx.input(|i| i.stable_dt).min(0.1);
@@ -530,8 +909,20 @@ impl App {
             // about sixty pictures a second, also on faster screens
             ctx.request_repaint_after(Duration::from_millis(15));
         }
+        self.cfg.vis_style %= STYLES.len() as u8;
+        let song = if self.cfg.radio.on { self.now_text().1 } else { self.queue.get(self.qi).map(|t| t.path.to_string_lossy().into_owned()).unwrap_or_default() };
+        if let Some(s) = self.vis.next(self.cfg.vis_auto, &song, playing, self.cfg.vis_style, dt) {
+            self.cfg.vis_style = s;
+            // no name over the picture when nobody asked for it
+            self.vis_named.get_or_insert(-10.0);
+        }
         let art = self.vis_art(ctx, radius);
-        self.vis.paint(ui.painter(), r, self.cfg.vis_style, art);
+        let style = self.cfg.vis_style;
+        let covers = if style == GALLERY || (self.vis.old == GALLERY && self.vis.fade < 1.0) { self.vis_covers() } else { vec![] };
+        self.vis.paint_on(ui.painter(), r, style, art, &covers, dt);
+        if self.vis.fade < 1.0 {
+            ctx.request_repaint();
+        }
         // the style's name for a moment after changing it
         let now = ctx.input(|i| i.time);
         let since = now - *self.vis_named.get_or_insert(now);
@@ -552,7 +943,9 @@ impl App {
     pub(super) fn vis_view(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let (r, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click());
         self.vis_paint(ui, ctx, r, 14.0);
-        ui.painter().rect_stroke(r, if theme::pixel() { 0.0 } else { 14.0 }, theme::edge(), egui::StrokeKind::Inside);
+        // some styles go right into the corners
+        let square = theme::pixel() || matches!(self.cfg.vis_style, 2 | 4 | GALLERY | 10);
+        ui.painter().rect_stroke(r, if square { 0.0 } else { 14.0 }, theme::edge(), egui::StrokeKind::Inside);
         if resp.hovered() {
             self.vis_wheel(ctx);
             let pos = resp.hover_pos().unwrap_or(r.center());
@@ -566,6 +959,7 @@ impl App {
                 }
             }
         }
+        self.vis_gear(ui, r, resp.contains_pointer());
         if resp.double_clicked() {
             self.set_vis_full(ctx, true);
         } else if resp.clicked() {
@@ -595,28 +989,71 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
     }
 
-    fn vis_menu(&mut self, resp: &Response, ctx: &egui::Context) {
-        resp.context_menu(|ui| {
-            for (i, s) in STYLES.iter().enumerate() {
-                if ui.selectable_label(self.cfg.vis_style == i as u8, *s).clicked() {
-                    self.cfg.vis_style = i as u8;
-                    self.vis_named = None;
-                    ui.close();
+    /// The button in the top right corner with the visualiser's options, there while the pointer is.
+    fn vis_gear(&mut self, ui: &mut Ui, r: Rect, near: bool) {
+        let b = Rect::from_min_size(pos2(r.right() - 42.0, r.top() + 8.0), vec2(34.0, 28.0));
+        let id = ui.id().with("vis_gear_open");
+        let was = ui.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+        if !near && !was {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let g = icon_button_at(ui, b, Icon::Gear, None, "vis_gear").on_hover_text("Style, and changing it by itself");
+        let open = egui::Popup::menu(&g).show(|ui| self.vis_options(ui, &ctx)).is_some();
+        ui.data_mut(|d| d.insert_temp(id, open));
+    }
+
+    /// The styles, and whether they change by themselves.
+    pub(super) fn vis_styles(&mut self, ui: &mut Ui) {
+        let room = ui.ctx().content_rect().height() - 40.0;
+        egui::ScrollArea::vertical().max_height(room.max(80.0)).show(ui, |ui| {
+            ui.menu_button("Auto", |ui| {
+                for (i, (name, _)) in EVERY.iter().enumerate() {
+                    if ui.selectable_label(self.cfg.vis_auto == i as u8, *name).clicked() {
+                        self.cfg.vis_auto = i as u8;
+                        self.vis.since = 0.0;
+                        ui.close();
+                    }
                 }
-            }
+            })
+            .response
+            .on_hover_text("Change to another style by itself");
             ui.separator();
-            if ui.button(if self.vis_full { "Leave full screen" } else { "Full screen (F11)" }).clicked() {
-                self.set_vis_full(ctx, !self.vis_full);
-                ui.close();
-            }
-            if ui.button("Back to the covers").clicked() {
-                self.cfg.vis = false;
-                if self.vis_full {
-                    self.set_vis_full(ctx, false);
+            egui::Grid::new("vis_styles").num_columns(2).spacing([6.0, 2.0]).show(ui, |ui| {
+                for (i, s) in STYLES.iter().enumerate() {
+                    if ui.selectable_label(self.cfg.vis_style == i as u8, *s).clicked() {
+                        self.cfg.vis_style = i as u8;
+                        // someone who picks one wants to see it
+                        self.cfg.vis_auto = 0;
+                        self.vis_named = None;
+                        ui.close();
+                    }
+                    if i % 2 == 1 {
+                        ui.end_row();
+                    }
                 }
-                ui.close();
-            }
+            });
         });
+    }
+
+    fn vis_menu(&mut self, resp: &Response, ctx: &egui::Context) {
+        resp.context_menu(|ui| self.vis_options(ui, ctx));
+    }
+
+    fn vis_options(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        self.vis_styles(ui);
+        ui.separator();
+        if ui.button(if self.vis_full { "Leave full screen" } else { "Full screen (F11)" }).clicked() {
+            self.set_vis_full(ctx, !self.vis_full);
+            ui.close();
+        }
+        if ui.button("Back to the covers").clicked() {
+            self.cfg.vis = false;
+            if self.vis_full {
+                self.set_vis_full(ctx, false);
+            }
+            ui.close();
+        }
     }
 
     /// The visualiser over the whole screen: a click plays or pauses, double click, Esc or F11 leaves.
@@ -630,6 +1067,7 @@ impl App {
             self.vis_moved = now;
         }
         let a = ((2.5 - (now - self.vis_moved)) / 0.5).clamp(0.0, 1.0) as f32;
+        self.vis_gear(ui, r.shrink(12.0), a > 0.0);
         if a <= 0.0 {
             ctx.set_cursor_icon(egui::CursorIcon::None);
         } else {
@@ -676,6 +1114,28 @@ mod tests {
             assert!((lo..hi).contains(&hz), "{hz} Hz showed up at {lo}..{hi}");
             assert!(v.bands[top] > 0.6);
         }
+    }
+
+    #[test]
+    fn auto_goes_round_all_the_styles() {
+        let mut v = Vis::default();
+        let (mut now, mut seen) = (3u8, vec![]);
+        for _ in 0..(18 * 40 * STYLES.len()) {
+            if let Some(s) = v.next(1, "a", true, now, 1.0 / 40.0) {
+                assert_ne!(s, now);
+                now = s;
+                seen.push(s);
+            }
+        }
+        let first: std::collections::HashSet<u8> = seen.iter().take(STYLES.len() - 1).copied().collect();
+        assert_eq!(first.len(), STYLES.len() - 1, "{seen:?}");
+        // off, or paused: it stays
+        assert!((0..4000).all(|_| v.next(0, "a", true, 1, 0.1).is_none() && v.next(1, "a", false, 1, 0.1).is_none()));
+        // with every song: only when it changes
+        let mut v = Vis::default();
+        assert!((0..100).all(|_| v.next(BY_SONG, "a", true, 1, 0.1).is_none()));
+        assert!(v.next(BY_SONG, "b", true, 1, 0.1).is_some());
+        assert!(v.next(BY_SONG, "b", true, 1, 0.1).is_none());
     }
 
     #[test]

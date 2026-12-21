@@ -21,9 +21,6 @@ pub struct Found {
 }
 
 impl Found {
-    pub fn short(&self) -> String {
-        format!("{:.0} BPM  ·  {}", self.bpm, short_key(&self.key))
-    }
     /// The tempo and the key on their own, for columns: "120" and "Am".
     pub fn columns(&self) -> (String, String) {
         (format!("{:.0}", self.bpm), short_key(&self.key))

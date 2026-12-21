@@ -469,6 +469,9 @@ pub struct CoverReply {
     pub skipped: bool,
 }
 
+/// How far from `center` a cover may be and still be worth loading: as far as is on screen.
+pub static COVER_REACH: AtomicUsize = AtomicUsize::new(12);
+
 /// Background worker that decodes covers. Stale requests (far from `center`) are skipped.
 pub fn spawn_cover_worker(
     ctx: egui::Context,
@@ -481,7 +484,7 @@ pub fn spawn_cover_worker(
         .spawn(move || {
             while let Ok(req) = req_rx.recv() {
                 let c = center.load(Ordering::Relaxed);
-                if c != usize::MAX && req.album.abs_diff(c) > 12 {
+                if c != usize::MAX && req.album.abs_diff(c) > COVER_REACH.load(Ordering::Relaxed) {
                     // user scrolled away; tell UI so it can re-request later
                     let _ = rep_tx.send(CoverReply { key: req.key, image: None, skipped: true });
                     ctx.request_repaint();

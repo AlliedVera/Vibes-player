@@ -14,6 +14,16 @@ fn is_pdf(name: &str) -> bool {
     name.to_ascii_lowercase().ends_with(".pdf")
 }
 
+/// A page on its way to the screen.
+#[derive(Clone)]
+pub enum Page {
+    /// being read on another thread, which leaves it here (None: it can't be shown)
+    Loading(Arc<std::sync::OnceLock<Option<TextureHandle>>>),
+    Ready(TextureHandle),
+    /// a PDF, or a file that can't be read
+    No,
+}
+
 impl App {
     pub(super) fn has_booklet(&self, ai: usize) -> bool {
         self.cfg.booklets.get(&self.albums[ai].key).is_some_and(|v| !v.is_empty())
@@ -63,25 +73,44 @@ impl App {
         self.lib.booklet_tex.retain(|(k, _), _| *k != key);
     }
 
-    /// A page as a picture, loaded on first use; None for a PDF or a file that can't be read.
-    pub(super) fn booklet_page(&mut self, ctx: &egui::Context, ai: usize, page: usize) -> Option<TextureHandle> {
-        let key = self.albums[ai].key.clone();
-        if let Some(t) = self.lib.booklet_tex.get(&(key.clone(), page)) {
-            return t.clone();
+    /// A page as a picture. It is read in the background when first asked for, so nothing waits.
+    pub(super) fn booklet_page(&mut self, ctx: &egui::Context, ai: usize, page: usize) -> Page {
+        let id = (self.albums[ai].key.clone(), page);
+        match self.lib.booklet_tex.get(&id) {
+            Some(Page::Loading(l)) => match l.get() {
+                Some(t) => {
+                    let p = t.clone().map_or(Page::No, Page::Ready);
+                    self.lib.booklet_tex.insert(id, p.clone());
+                    return p;
+                }
+                None => return Page::Loading(l.clone()),
+            },
+            Some(p) => return p.clone(),
+            None => {}
         }
-        let path = self.booklet_pages(ai).get(page).cloned()?;
-        let tex = if is_pdf(&path.to_string_lossy()) {
-            None
-        } else {
-            image::open(&path).ok().map(|i| {
-                // pages are kept no bigger than a screen needs
-                let i = if i.width().max(i.height()) > 1800 { i.resize(1800, 1800, image::imageops::FilterType::Triangle) } else { i };
-                let rgba = i.to_rgba8();
-                ctx.load_texture(format!("booklet-{key}-{page}"), egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()), TextureOptions::LINEAR)
-            })
-        };
-        self.lib.booklet_tex.insert((key, page), tex.clone());
-        tex
+        let Some(path) = self.booklet_pages(ai).get(page).cloned() else { return Page::No };
+        if is_pdf(&path.to_string_lossy()) {
+            self.lib.booklet_tex.insert(id, Page::No);
+            return Page::No;
+        }
+        // a few at a time: scans are big
+        let busy = self.lib.booklet_tex.values().filter(|p| matches!(p, Page::Loading(l) if l.get().is_none())).count();
+        let slot = Arc::new(std::sync::OnceLock::new());
+        if busy < 3 {
+            self.lib.booklet_tex.insert(id.clone(), Page::Loading(slot.clone()));
+            let (ctx, out, name) = (ctx.clone(), slot.clone(), format!("booklet-{}-{page}", id.0));
+            std::thread::spawn(move || {
+                let tex = image::open(&path).ok().map(|i| {
+                    // pages are kept no bigger than a screen needs
+                    let i = if i.width().max(i.height()) > 1800 { i.resize(1800, 1800, image::imageops::FilterType::Triangle) } else { i };
+                    let rgba = i.to_rgba8();
+                    ctx.load_texture(name, egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()), theme::SMOOTH)
+                });
+                let _ = out.set(tex);
+                ctx.request_repaint();
+            });
+        }
+        Page::Loading(slot)
     }
 
     /// The booklet open on the screen: two pages side by side, the cover on its own first.
@@ -144,7 +173,10 @@ impl App {
             for (k, &pg) in spread.iter().enumerate() {
                 let slot = Rect::from_min_size(pos2(start + k as f32 * half, area.top()), vec2(half, area.height()));
                 match self.booklet_page(ui.ctx(), ai, pg) {
-                    Some(t) => {
+                    Page::Loading(_) => {
+                        ui.painter().text(slot.center(), Align2::CENTER_CENTER, "Loading...", theme::font(14.0), dim());
+                    }
+                    Page::Ready(t) => {
                         let [w, h] = t.size();
                         let a = w as f32 / h as f32;
                         let fit = if slot.width() / slot.height() > a { vec2(slot.height() * a, slot.height()) } else { vec2(slot.width(), slot.width() / a) };
@@ -154,7 +186,7 @@ impl App {
                         ui.painter().rect_filled(pr.translate(vec2(0.0, 6.0)), 2.0, Color32::from_black_alpha(90));
                         ui.painter().image(t.id(), pr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
                     }
-                    None => {
+                    Page::No => {
                         let pdf = is_pdf(&pages[pg].to_string_lossy());
                         let card = Rect::from_center_size(slot.center(), vec2(260.0, 150.0));
                         ui.painter().rect_filled(card, 12.0, Color32::from_white_alpha(14));

@@ -25,6 +25,8 @@ pub struct RadioUi {
     pub power: bool,
     /// the station being listened to
     tuned: Option<Station>,
+    /// the station whose equaliser curve is in use
+    pub eq_for: Option<Station>,
     art: Option<StationArt>,
     art_rx: Option<Receiver<(String, Option<egui::ColorImage>)>>,
     scroll: f32,
@@ -57,6 +59,7 @@ impl Default for RadioUi {
             moved_at: -10.0,
             power: false,
             tuned: None,
+            eq_for: None,
             art: None,
             art_rx: None,
             scroll: 0.0,
@@ -172,6 +175,7 @@ impl App {
             self.cfg.vis = false;
             self.eq = self.cfg.eq2_default;
             self.apply_eq();
+            self.radio.eq_for = None;
             self.radio_ready(ctx);
             // like switching on a real one: it plays where it was left
             if self.cfg.radio.last.is_some() {
@@ -181,6 +185,10 @@ impl App {
             self.radio_power(ctx, false);
             if let Some(t) = self.queue.get(self.qi).filter(|_| self.audio.has_track()).cloned() {
                 self.load_eq_for(&t);
+            } else {
+                self.radio.eq_for = None;
+                self.eq = self.cfg.eq2_default;
+                self.apply_eq();
             }
         }
     }
@@ -308,6 +316,11 @@ impl App {
             let last = self.cfg.radio.last.clone();
             self.radio_find(last.as_ref());
         }
+        if self.radio.eq_for.is_none() {
+            if let Some(s) = self.cfg.radio.last.clone() {
+                self.load_eq_station(&s);
+            }
+        }
         if !self.radio.fresh && !self.radio.finder.busy() && self.radio.finder.error.is_empty() {
             self.radio_ask(ctx);
         }
@@ -365,12 +378,14 @@ impl App {
                 self.radio.reveal = true;
             }
         }
+        // minimised, nothing is drawn and egui's clock stands still: no gliding or waiting then
+        let hidden = ctx.input(|i| i.viewport().minimized == Some(true));
         // the dial glides to where it was sent, or runs out after a flick and settles on a station
         let dt = ctx.input(|i| i.stable_dt).min(0.05);
         if !self.radio.dragging {
             if let Some(g) = self.radio.goal {
                 let d = g - self.dial();
-                if d.abs() < 0.004 {
+                if d.abs() < 0.004 || hidden {
                     self.set_dial(g);
                     self.radio.goal = None;
                 } else {
@@ -407,11 +422,12 @@ impl App {
         // resting on a station: tune in, once the dial has been still for a moment
         let still = !self.radio.dragging && self.radio.goal.is_none() && self.radio.speed == 0.0;
         if let Some((s, _)) = near.filter(|(_, o)| still && *o < 0.5 && self.radio.tuned.is_none()) {
-            let wait = 0.35 - (now - self.radio.moved_at);
+            let wait = if hidden { 0.0 } else { 0.35 - (now - self.radio.moved_at) };
             if wait <= 0.0 {
                 if let Some(r) = &self.radio.radio {
                     r.tune(&s);
                 }
+                self.load_eq_station(&s);
                 self.cfg.radio.last = Some(s.clone());
                 self.radio.tuned = Some(s);
             } else {
@@ -819,25 +835,27 @@ impl App {
         p.circle_stroke(c, r, Stroke::new(1.0, k.trim));
     }
 
-    /// The radio as a small square, for the tiny window.
-    pub(super) fn radio_face(&mut self, ui: &mut Ui, ctx: &egui::Context, r: Rect, corner: f32) {
-        let k = set_colors(self.radio.power);
+    /// The radio in the tiny window: the station's picture, with its name and the song under it.
+    /// `words` fades those out for the buttons, which bring their own.
+    pub(super) fn radio_face(&mut self, ui: &mut Ui, ctx: &egui::Context, r: Rect, corner: f32, words: f32) {
         let p = ui.painter().clone();
-        cabinet(&p, r, corner, &k);
-        let side = r.width();
-        let m = side * 0.07;
-        let inner = r.shrink(m);
         let (tex, _) = self.station_art(ctx);
+        let all = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        p.add(egui::epaint::RectShape::filled(r, corner, Color32::WHITE).with_texture(tex, all));
+        if words <= 0.0 {
+            return;
+        }
         let (name, line) = self.now_text();
-        let dial = Rect::from_min_size(inner.min, vec2(inner.width(), inner.height() * 0.42));
-        self.paint_dial(&p, dial, &k);
-        let below = Rect::from_min_max(pos2(inner.left(), dial.bottom() + m * 0.8), inner.max);
-        let pic = Rect::from_min_size(below.min, Vec2::splat(below.height().min(below.width() * 0.4)));
-        p.add(egui::epaint::RectShape::filled(pic, 6.0, Color32::WHITE).with_texture(tex, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))));
-        let x = pic.right() + m * 0.7;
-        let y = pic.center().y;
-        elided(&p, pos2(x, y - 10.0), &name, theme::ts(14.0), Color32::WHITE, inner.right() - x);
-        elided(&p, pos2(x, y + 9.0), &line, theme::ts(12.0), accent_bright(), inner.right() - x);
+        let ink = |c: Color32| c.gamma_multiply(words);
+        let m = r.width() * 0.055 + 4.0;
+        let band = Rect::from_min_max(pos2(r.left(), r.bottom() - 74.0), r.max);
+        let round = if theme::pixel() { 0.0 } else { corner };
+        // the shade ends above the rounded corners, which a plain rounded strip fills
+        theme::grad(&p, Rect::from_min_max(band.min, pos2(r.right(), r.bottom() - round)), Color32::TRANSPARENT, Color32::from_black_alpha((190.0 * words) as u8));
+        let foot = egui::epaint::CornerRadiusF32 { nw: 0.0, ne: 0.0, sw: round, se: round };
+        p.rect_filled(Rect::from_min_max(pos2(r.left(), r.bottom() - round), r.max), egui::CornerRadius::from(foot), Color32::from_black_alpha((190.0 * words) as u8));
+        elided(&p, pos2(r.left() + m, r.bottom() - m - 24.0), &name, theme::ts(15.0), ink(Color32::WHITE), r.width() - 2.0 * m);
+        elided(&p, pos2(r.left() + m, r.bottom() - m - 5.0), &line, theme::ts(12.5), ink(Color32::from_gray(215)), r.width() - 2.0 * m);
     }
 
     /// Under the title in the player: whether it is on air, then its buttons and the volume.
@@ -1132,7 +1150,7 @@ impl StationArt {
     fn new(ctx: &egui::Context, id: String, img: egui::ColorImage) -> Self {
         let soft = ctx.load_texture("station_soft", ambient_image(&img), if theme::pixel() { TextureOptions::NEAREST } else { TextureOptions::LINEAR });
         let tint = dominant_color(&img);
-        let tex = if theme::pixel() { ctx.load_texture("station", theme::pixel_picture(&img), TextureOptions::NEAREST) } else { ctx.load_texture("station", img, TextureOptions::LINEAR) };
+        let tex = if theme::pixel() { ctx.load_texture("station", theme::pixel_picture(&img), theme::BLOCKY) } else { ctx.load_texture("station", img, theme::SMOOTH) };
         Self { id, theme: theme::id(), tex, soft, tint }
     }
 }

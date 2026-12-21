@@ -40,6 +40,15 @@ pub fn profile_for(cfg: &Config, t: &Track) -> (Curve, &'static str) {
     }
 }
 
+/// A radio station's own profile, or the default curve. Stations go by their address, which is the
+/// same in the directory and among the ones that come with Vibes.
+fn station_profile(cfg: &Config, s: Option<&radio::Station>) -> (Curve, &'static str) {
+    match s.and_then(|s| cfg.eq2_stations.get(&s.url)) {
+        Some(c) => (*c, "station"),
+        None => (cfg.eq2_default, "default"),
+    }
+}
+
 impl App {
     pub(super) fn apply_eq(&mut self) {
         self.audio.eq.set(&self.eq, self.cfg.eq_on);
@@ -48,14 +57,28 @@ impl App {
     pub(super) fn load_eq_for(&mut self, t: &Track) {
         self.eq = profile_for(&self.cfg, t).0;
         self.eq_drag = None;
+        self.radio.eq_for = None;
+        self.apply_eq();
+    }
+
+    /// The curve saved for a station, when it is tuned in to. Coming back to the same one (after a
+    /// pause, say) leaves a curve that is still being worked on alone.
+    pub(super) fn load_eq_station(&mut self, s: &radio::Station) {
+        if self.radio.eq_for.as_ref().is_some_and(|x| x.url == s.url) {
+            return;
+        }
+        self.eq = station_profile(&self.cfg, Some(s)).0;
+        self.eq_drag = None;
+        self.radio.eq_for = Some(s.clone());
         self.apply_eq();
     }
 
     pub(super) fn eq_panel(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        // the radio has the default curve
         let target = self.queue.get(self.qi).filter(|_| self.audio.has_track() && !self.cfg.radio.on).cloned();
+        let station = self.radio.eq_for.clone().filter(|_| self.cfg.radio.on);
         let (saved, src) = match &target {
             Some(t) => profile_for(&self.cfg, t),
+            None if self.cfg.radio.on => station_profile(&self.cfg, station.as_ref()),
             None => (self.cfg.eq2_default, "default"),
         };
         let before = (self.eq, self.cfg.eq_on);
@@ -95,7 +118,11 @@ impl App {
                 .left();
         }
         let which = match (&target, src) {
-            (None, _) if self.cfg.radio.on => "Radio, default curve".to_string(),
+            (None, _) if self.cfg.radio.on => match &station {
+                Some(s) if src == "station" => format!("Station profile: {}", s.name),
+                Some(s) => format!("Default curve: {}", s.name),
+                None => "Radio, default curve".to_string(),
+            },
             (None, _) => "Nothing playing, default curve".to_string(),
             (Some(t), "song") => format!("Song profile: {}", t.title),
             (Some(t), "album") => format!("Album profile: {}", t.album),
@@ -109,29 +136,52 @@ impl App {
         // footer
         let has_song = target.as_ref().is_some_and(|t| self.cfg.eq2_tracks.contains_key(&track_key(t)));
         let has_album = target.as_ref().is_some_and(|t| self.cfg.eq2_albums.contains_key(&album_key(t)));
+        let has_station = station.as_ref().is_some_and(|s| self.cfg.eq2_stations.contains_key(&s.url));
+        let radio = self.cfg.radio.on;
         let mut removed = false;
         ui.horizontal(|ui| {
-            ui.add_enabled_ui(target.is_some(), |ui| {
-                let hint = "Play a song first";
-                // the pixel letters are wider
-                let (song, album) = if theme::pixel() { ("Song", "Album") } else { ("Save for song", "Save for album") };
-                if glass_button(ui, song, false).on_hover_text("Save the curve for this song").on_disabled_hover_text(hint).clicked() {
-                    if let Some(t) = &target {
-                        self.cfg.eq2_tracks.insert(track_key(t), self.eq);
+            if radio {
+                ui.add_enabled_ui(station.is_some(), |ui| {
+                    let b = glass_button(ui, if theme::pixel() { "Station" } else { "Save for station" }, false);
+                    if b.on_hover_text("Use this curve whenever this station is on").on_disabled_hover_text("Tune in to a station first").clicked() {
+                        if let Some(s) = &station {
+                            self.cfg.eq2_stations.insert(s.url.clone(), self.eq);
+                        }
                     }
-                }
-                let tip = if has_song { "This song keeps its own profile, which wins over the album's" } else { "Use this curve for every song on the album" };
-                if glass_button(ui, album, false).on_hover_text(tip).on_disabled_hover_text(hint).clicked() {
-                    if let Some(t) = &target {
-                        self.cfg.eq2_albums.insert(album_key(t), self.eq);
+                });
+            } else {
+                ui.add_enabled_ui(target.is_some(), |ui| {
+                    let hint = "Play a song first";
+                    // the pixel letters are wider
+                    let (song, album) = if theme::pixel() { ("Song", "Album") } else { ("Save for song", "Save for album") };
+                    if glass_button(ui, song, false).on_hover_text("Save the curve for this song").on_disabled_hover_text(hint).clicked() {
+                        if let Some(t) = &target {
+                            self.cfg.eq2_tracks.insert(track_key(t), self.eq);
+                        }
                     }
-                }
-            });
+                    let tip = if has_song { "This song keeps its own profile, which wins over the album's" } else { "Use this curve for every song on the album" };
+                    if glass_button(ui, album, false).on_hover_text(tip).on_disabled_hover_text(hint).clicked() {
+                        if let Some(t) = &target {
+                            self.cfg.eq2_albums.insert(album_key(t), self.eq);
+                        }
+                    }
+                });
+            }
             let more = glass_button(ui, "...", false).on_hover_text("More");
             egui::Popup::menu(&more).show(|ui| {
                 if ui.button("Save as default for everything").clicked() {
                     self.cfg.eq2_default = self.eq;
                     ui.close();
+                }
+                if radio {
+                    if ui.add_enabled(has_station, egui::Button::new("Remove station profile")).clicked() {
+                        if let Some(s) = &station {
+                            self.cfg.eq2_stations.remove(&s.url);
+                        }
+                        removed = true;
+                        ui.close();
+                    }
+                    return;
                 }
                 if ui.add_enabled(has_song, egui::Button::new("Remove song profile")).clicked() {
                     if let Some(t) = &target {
@@ -150,9 +200,10 @@ impl App {
             });
         });
         if removed {
-            if let Some(t) = &target {
-                self.eq = profile_for(&self.cfg, t).0;
-            }
+            self.eq = match &target {
+                Some(t) => profile_for(&self.cfg, t).0,
+                None => station_profile(&self.cfg, station.as_ref()).0,
+            };
         }
         if before != (self.eq, self.cfg.eq_on) {
             self.apply_eq();

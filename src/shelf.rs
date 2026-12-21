@@ -89,6 +89,9 @@ pub struct Lib {
     pub path_ix: HashMap<PathBuf, usize>,
     /// sort, reversed, format shown, formats mixed: what order was made for
     pub sorted_as: (u8, bool, u8, bool),
+    /// what is typed in the library's search box, and what order was last made for
+    pub find: String,
+    found_as: String,
     pub open: Option<Open>,
     pub drag: Option<Drag>,
     /// on-screen rect of each visible case this frame, so a closing case flies to the right spot
@@ -108,8 +111,8 @@ pub struct Lib {
     wheel: f32,
     /// the booklet being read: album and page
     pub booklet: Option<(usize, usize)>,
-    /// booklet pages loaded so far, by album key and page; None for a PDF
-    pub booklet_tex: HashMap<(String, usize), Option<TextureHandle>>,
+    /// booklet pages asked for so far, by album key and page
+    pub booklet_tex: HashMap<(String, usize), booklet::Page>,
     /// the folders and files of the library, shown in place of the shelves when Some
     pub explorer: Option<crate::explorer::Explorer>,
 }
@@ -952,6 +955,7 @@ fn lean_pts(r: Rect, pivot: Pos2, a: f32) -> [Pos2; 4] {
 #[derive(Default)]
 struct BackAct {
     play: Option<usize>,
+    play_all: bool,
     drag: Option<usize>,
     add_album: bool,
     art: bool,
@@ -970,6 +974,8 @@ struct SceneAct {
     drag: Option<usize>,
     put_back: bool,
     booklet: bool,
+    /// there is no booklet: to where one is added
+    add_booklet: bool,
     sel: Option<usize>,
     /// a tape or record turned by hand, and by how much
     turn: Option<(usize, f32)>,
@@ -1039,7 +1045,7 @@ fn case_back_buttons(ui: &mut Ui, insert: Rect, ai: usize, fade: f32, note: Opti
     c.set_opacity(fade);
     if fold == 0 {
         if glass_button(&mut c, "Play album", true).clicked() {
-            act.play = Some(0);
+            act.play_all = true;
         }
         if glass_button(&mut c, "Add to playlist", false).clicked() {
             act.add_album = true;
@@ -1057,7 +1063,7 @@ fn case_back_buttons(ui: &mut Ui, insert: Rect, ai: usize, fade: f32, note: Opti
         egui::Popup::menu(&m).show(|ui| {
             ui.set_min_width(170.0);
             if ui.button("Play album").clicked() {
-                act.play = Some(0);
+                act.play_all = true;
                 ui.close();
             }
             if ui.button("Add to playlist").clicked() {
@@ -1374,8 +1380,9 @@ impl App {
             self.lib.open = None;
             self.lib.drag = None;
         }
-        if self.lib.sorted_as != want {
+        if self.lib.sorted_as != want || self.lib.found_as != self.lib.find {
             self.lib.sorted_as = want;
+            self.lib.found_as = self.lib.find.clone();
             let strip = |s: &str| {
                 let l = s.to_lowercase();
                 l.strip_prefix("the ").map(str::to_string).unwrap_or(l)
@@ -1397,6 +1404,20 @@ impl App {
             } else if !want.3 {
                 // CDs, then cassettes, then records, each in the order asked for
                 order.sort_by_key(|&a| format_rank(self.fmt_of(a)));
+            }
+            let find = self.lib.find.to_lowercase();
+            let words: Vec<&str> = find.split_whitespace().collect();
+            if !words.is_empty() {
+                order.retain(|&a| {
+                    let a = &self.albums[a];
+                    let mut all = format!("{} {}", a.name, a.artist);
+                    for &t in &a.tracks {
+                        let t = &self.tracks[t];
+                        all += &format!(" {} {}", t.title, t.artist);
+                    }
+                    let all = all.to_lowercase();
+                    words.iter().all(|w| all.contains(w))
+                });
             }
             self.lib.order = order;
         }
@@ -1572,7 +1593,7 @@ impl App {
     fn album_menu_act(&mut self, ctx: &egui::Context, ai: usize, act: MenuAct, r: Rect, phi: f32) {
         match act {
             MenuAct::Open => self.open_case(ai, r, phi),
-            MenuAct::Play => self.play_album(ai, 0),
+            MenuAct::Play => self.play_whole(ai),
             MenuAct::AddToSetlist => {
                 let paths = self.album_paths(ai);
                 self.setlist_insert(paths, None);
@@ -1621,12 +1642,11 @@ impl App {
         }
         let mut first = start.saturating_sub(skipped).min(q.len() - 1);
         if shuffle {
-            for i in (1..q.len()).rev() {
-                let j = (self.rand() % (i as u64 + 1)) as usize;
-                q.swap(i, j);
-            }
+            self.mix(&mut q);
             first = 0;
         }
+        // the playlist is what plays, in its own order or mixed by its own button
+        self.cfg.shuffle = 0;
         self.follow = true;
         self.queue = q;
         self.qi = first;
@@ -1664,6 +1684,9 @@ impl App {
             _ => self.shelf_view(&mut child, ctx, content, 0),
         }
         ui.painter().rect_stroke(content, 14.0, theme::edge(), egui::StrokeKind::Inside);
+        if self.lib.order.is_empty() && !self.lib.find.is_empty() && self.lib.explorer.is_none() {
+            ui.painter().text(content.center(), Align2::CENTER_CENTER, "No albums found", theme::font(16.0), dim());
+        }
 
         if sw > 1.0 {
             let mut pu = ui.new_child(egui::UiBuilder::new().id_salt("setlist").max_rect(panel));
@@ -1714,7 +1737,9 @@ impl App {
         let view_w = w(ui, &[&look_l, &format!("{sort_l}      "), &show_l]) + 8.0;
         let menu_w = pill_w(ui, "View      ") + sp + 8.0;
         let explore_w = pill_w(ui, "Explorer") + sp;
-        let room = ui.available_width() - right_w - 12.0;
+        // the search box takes what is left, and at least this
+        let find_w = if exploring { 0.0 } else { 130.0 };
+        let room = ui.available_width() - right_w - 12.0 - find_w;
         // 0: all out, 1: look, sort and show in one menu, 2: no title either
         let fold = if start_w + view_w + explore_w <= room {
             0
@@ -1781,6 +1806,12 @@ impl App {
             if glass_button(ui, "Explorer", exploring).on_hover_text("The library's folders and files, and tidying them up").clicked() {
                 self.toggle_explorer();
             }
+            if !exploring {
+                let w = (ui.available_width() - right_w - 12.0).min(210.0);
+                if w > 90.0 {
+                    self.library_search(ui, w);
+                }
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if let Some(v) = &update {
                     if glass_button(ui, &format!("Update {v}"), true).on_hover_text("A newer Vibes is out: download it and restart").clicked() {
@@ -1795,7 +1826,7 @@ impl App {
                 if glass_button(ui, &list_l, self.cfg.setlist_open).on_hover_text("Show / hide the playlist").clicked() {
                     self.cfg.setlist_open = !self.cfg.setlist_open;
                 }
-                let shown = if self.cfg.lib_format > 0 { format!("{} of {} albums", self.lib.order.len(), self.albums.len()) } else { format!("{} albums", self.albums.len()) };
+                let shown = if self.lib.order.len() != self.albums.len() { format!("{} of {} albums", self.lib.order.len(), self.albums.len()) } else { format!("{} albums", self.albums.len()) };
                 // left out when the window is too narrow for it next to the buttons
                 let tw = ui.painter().layout_no_wrap(shown.clone(), egui::TextStyle::Body.resolve(ui.style()), dim()).size().x;
                 if ui.available_width() > tw + 12.0 {
@@ -1803,6 +1834,35 @@ impl App {
                 }
             });
         });
+    }
+
+    /// Leaves only the albums on the shelves that have what is typed in their name, their artist
+    /// or one of their songs.
+    fn library_search(&mut self, ui: &mut Ui, width: f32) {
+        let ctx = ui.ctx().clone();
+        let id = egui::Id::new("lib_search");
+        let (rect, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
+        let focused = ctx.memory(|m| m.has_focus(id));
+        let t = ctx.animate_bool_with_time(id.with("glow"), focused, 0.14);
+        theme::well(ui.painter(), rect, 14.0, t);
+        search::looking_glass(ui.painter(), pos2(rect.left() + 14.0, rect.center().y - 1.0), Color32::from_gray(180));
+        let was = self.lib.find.clone();
+        let has = !was.is_empty();
+        // Esc empties it first; an open case or a dialog has it before that
+        if has && self.lib.open.is_none() && ctx.memory(|m| m.top_modal_layer().is_none()) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+            self.lib.find.clear();
+        }
+        let field = Rect::from_min_max(pos2(rect.left() + 25.0, rect.top() + 4.0), pos2(rect.right() - if has { 24.0 } else { 8.0 }, rect.bottom() - 4.0));
+        ui.new_child(egui::UiBuilder::new().max_rect(field)).add(
+            egui::TextEdit::singleline(&mut self.lib.find).id(id).hint_text("Search").frame(egui::Frame::NONE).margin(egui::Margin::ZERO).align(egui::Align2::LEFT_CENTER).desired_width(field.width()),
+        );
+        if has && search::clear_cross(ui, pos2(rect.right() - 14.0, rect.center().y), id.with("clear")) {
+            self.lib.find.clear();
+        }
+        if self.lib.find != was {
+            self.lib.open = None;
+            self.lib_prepare();
+        }
     }
 
     /// Into the folder view and back out to the shelves.
@@ -2585,6 +2645,9 @@ impl App {
             self.lib.booklet = Some((ai, 0));
         }
 
+        if act.play_all {
+            self.play_whole(ai);
+        }
         if let Some(n) = act.play {
             self.play_album(ai, n);
         }
@@ -2632,6 +2695,8 @@ impl App {
             ui.add_space(6.0);
             // leave the bottom free for the buttons in the corners
             let list_h = (ui.available_height() - 44.0).max(0.0);
+            let time_w = widest(ui.painter(), theme::font(13.0), ids.iter().map(|&i| fmt_time(self.tracks[i].secs as f32)));
+            let key_w = widest(ui.painter(), theme::font(12.5), ids.iter().filter_map(|&i| Some(self.analysis.peek(&self.tracks[i])?.columns().1)));
             egui::ScrollArea::vertical().id_salt(("back_list", ai)).max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
                 for (n, &ti) in ids.iter().enumerate() {
                     let t = &self.tracks[ti];
@@ -2648,7 +2713,7 @@ impl App {
                     let tr = pp.text(pos2(row.right() - 6.0, row.center().y), Align2::RIGHT_CENTER, fmt_time(t.secs as f32), theme::font(13.0), Color32::from_gray(150));
                     // how often it was played, in a column of its own left of the time
                     let plays = self.plays_of(ti);
-                    let x = tr.left() - 14.0;
+                    let x = row.right() - 6.0 - time_w - 14.0;
                     let shade = if plays > 0 { 150 } else { 95 };
                     pp.text(pos2(x, row.center().y), Align2::RIGHT_CENTER, format!("{plays}×"), theme::font(12.5), Color32::from_gray(shade));
                     let mut tr = Rect::from_min_max(pos2(x - 40.0, tr.top()), tr.max);
@@ -2659,7 +2724,7 @@ impl App {
                         let key_x = row.right() - if wide { 98.0 } else { 82.0 };
                         let bpm_x = key_x - if wide { 38.0 } else { 32.0 };
                         let bpm = if wide { format!("{bpm} BPM") } else { bpm };
-                        pp.text(pos2(key_x, row.center().y), Align2::RIGHT_CENTER, key, theme::font(12.5), accent_bright());
+                        pp.text(pos2(key_x - key_w, row.center().y), Align2::LEFT_CENTER, key, theme::font(12.5), accent_bright());
                         let b = pp.text(pos2(bpm_x, row.center().y), Align2::RIGHT_CENTER, bpm, theme::font(12.5), Color32::from_gray(150));
                         tr.min.x = b.left().min(bpm_x - 22.0);
                     }
@@ -2914,6 +2979,9 @@ impl App {
         if act.booklet {
             self.lib.booklet = Some((ai, 0));
         }
+        if act.add_booklet {
+            self.open_art_editor_booklet(ctx, ai);
+        }
         let Some(o) = self.lib.open.as_mut() else { return };
         if act.put_back {
             o.media_goal = false;
@@ -2941,6 +3009,8 @@ impl App {
     fn disc_scene(&mut self, ui: &mut Ui, ctx: &egui::Context, p: &egui::Painter, area: Rect, r: Rect, ai: usize, m: f32, items: &[media::Item], look: &Look, rot: f32, sel: usize, flips: &[f32], playing: Option<(usize, usize, f32)>, ready: bool, act: &mut SceneAct) {
         let me = ease(m);
         let n = items.len();
+        // asked for as the lid starts to move, so it is there when the inside shows
+        let first = if self.has_booklet(ai) { Some(self.booklet_page(ctx, ai, 0)) } else { None };
         // it moves over and shrinks to leave room for the lid
         let s = 1.0 + (((area.width() - 60.0) / (2.0 * r.width())).min((area.height() - 130.0) / r.height()).min(1.0) - 1.0) * me;
         let (cw, ch) = (r.width() * s, r.height() * s);
@@ -3018,10 +3088,25 @@ impl App {
             warp(p, tex, &lid, FRONT_ART, col, uv);
             fill_quad(p, &[lid(0.0, 0.0), lid(0.105, 0.0), lid(0.105, 1.0), lid(0.0, 1.0)], Color32::from_rgb(12, 12, 14));
         } else {
-            // its inside: the back page of the booklet, held by the tabs
+            // its inside: the first page of the booklet, held by the tabs
             let (u0, u1, v0, v1) = FRONT_ART;
             let paper = gen_art::dark_paper(look.tint);
             fill_quad(p, &[lid(u0, v0), lid(u1, v0), lid(u1, v1), lid(u0, v1)], shade_col(paper, 1.4));
+            if let Some(booklet::Page::Ready(t)) = &first {
+                // the lid is seen from inside, so left and right change places
+                let [iw, ih] = t.size();
+                let (pw, ph) = ((u1 - u0) * b.w, (v1 - v0) * b.h);
+                let wide = (iw as f32 / ih as f32) / (pw / ph);
+                let (at, uv) = if (0.85..1.18).contains(&wide) {
+                    // about square: fills the lid, a sliver trimmed off
+                    let (x, y) = ((1.0 - 1.0 / wide).max(0.0) / 2.0, (1.0 - wide).max(0.0) / 2.0);
+                    ((u0, u1, v0, v1), Rect { min: pos2(1.0 - x, y), max: pos2(x, 1.0 - y) })
+                } else {
+                    let (x, y) = ((1.0 - wide).max(0.0) / 2.0 * (u1 - u0), (1.0 - 1.0 / wide).max(0.0) / 2.0 * (v1 - v0));
+                    ((u0 + x, u1 - x, v0 + y, v1 - y), Rect { min: pos2(1.0, 0.0), max: pos2(0.0, 1.0) })
+                };
+                warp(p, t.id(), &lid, at, Color32::from_gray(238), uv);
+            }
             for v in [0.145, 0.855] {
                 fill_quad(p, &[lid(0.94, v - 0.045), lid(0.99, v - 0.045), lid(0.99, v + 0.045), lid(0.94, v + 0.045)], Color32::from_rgba_unmultiplied(70, 72, 80, 200));
             }
@@ -3029,19 +3114,24 @@ impl App {
             // the clear plastic catches the light
             fill_quad(p, &[lid(0.2, 0.0), lid(0.5, 0.0), lid(0.32, 1.0), lid(0.12, 1.0)], Color32::from_white_alpha(8));
             if me > 0.9 {
-                let c = lid(0.55, 0.5);
-                let booklet = self.has_booklet(ai);
-                let txt = if booklet { "Booklet: click to read" } else { "No booklet yet" };
-                p.text(c, Align2::CENTER_CENTER, txt, FontId::proportional((ch * 0.04).clamp(11.0, 16.0)), text_on(shade_col(paper, 1.4)).gamma_multiply(0.8));
-                if ready && booklet {
-                    let hit = Rect::from_points(&corners);
-                    let resp = ui.interact(hit, ui.id().with(("lid", ai)), Sense::click());
+                let txt = match &first {
+                    Some(booklet::Page::No) => "Booklet: click to read",
+                    Some(_) => "",
+                    None => "Add a booklet",
+                };
+                if !txt.is_empty() {
+                    p.text(lid(0.55, 0.5), Align2::CENTER_CENTER, txt, FontId::proportional((ch * 0.04).clamp(11.0, 16.0)), text_on(shade_col(paper, 1.4)).gamma_multiply(0.8));
+                }
+                if ready {
+                    let resp = ui.interact(Rect::from_points(&corners), ui.id().with(("lid", ai)), Sense::click());
                     if resp.hovered() {
                         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
                     if resp.clicked() {
-                        act.booklet = true;
+                        act.booklet = first.is_some();
+                        act.add_booklet = first.is_none();
                     }
+                    resp.on_hover_text(if first.is_some() { "Read the booklet" } else { "Add scanned pages or a PDF" });
                 }
             }
         }

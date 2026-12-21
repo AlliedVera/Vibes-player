@@ -449,12 +449,19 @@ pub fn sky(p: &egui::Painter, rect: Rect) {
     }
 }
 
+/// For pictures drawn smaller than they are and at an angle: without this they glitter.
+/// Past their edges they go on mirrored, which the kaleidoscope uses.
+pub const SMOOTH: TextureOptions = TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), wrap_mode: egui::TextureWrapMode::MirroredRepeat, ..TextureOptions::LINEAR };
+
+/// The same for covers in big pixels.
+pub const BLOCKY: TextureOptions = TextureOptions { wrap_mode: egui::TextureWrapMode::MirroredRepeat, ..TextureOptions::NEAREST };
+
 /// A picture as an old console would show it: big dots in few colours.
 pub fn pixel_picture(img: &egui::ColorImage) -> egui::ColorImage {
-    const N: usize = 56;
+    const N: usize = 88;
     // ordered dither, so skies and skin don't turn into flat patches
     const BAYER: [[f32; 4]; 4] = [[0.0, 8.0, 2.0, 10.0], [12.0, 4.0, 14.0, 6.0], [3.0, 11.0, 1.0, 9.0], [15.0, 7.0, 13.0, 5.0]];
-    const STEPS: f32 = 6.0;
+    const STEPS: f32 = 9.0;
     let [w, h] = img.size();
     if w < N || h < N {
         return img.clone();
@@ -487,7 +494,7 @@ pub fn pixel_picture(img: &egui::ColorImage) -> egui::ColorImage {
     for y in 0..N {
         for x in 0..N {
             if px[y * N + x].a() == 0 {
-                let (ix, iy) = (x.clamp(4, N - 5), y.clamp(4, N - 5));
+                let (ix, iy) = (x.clamp(6, N - 7), y.clamp(6, N - 7));
                 px[y * N + x] = px[iy * N + ix];
             }
         }
@@ -629,6 +636,7 @@ pub fn dot_icon(p: &egui::Painter, c: Pos2, icon: Icon, col: Color32) {
         Icon::Next => "#....#/##...#/###..#/####.#/###..#/##...#/#....#",
         Icon::Prev => "#....#/#...##/#..###/#.####/#..###/#...##/#....#",
         Icon::Shuffle => "......#../##...###./..#.#.#../...#...../..#.#.#../##...###./......#..",
+        Icon::ShuffleAlbum => "......#........./##...###....###./..#.#.#....#...#/...#.......#.#.#/..#.#.#....#...#/##...###....###./......#.........",
         Icon::Repeat => "..#....../.#######./..#.....#/........./#.....#../.#######./......#..",
         Icon::RepeatOne => "..#....../.#######./..#.#...#/....#..../#...#.#../.#######./......#..",
         Icon::Gear => "...#.../.#.#.#./..###../###.###/..###../.#.#.#./...#...",
