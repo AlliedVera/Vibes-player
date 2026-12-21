@@ -147,7 +147,7 @@ impl App {
     pub(super) fn explorer_view(&mut self, ui: &mut Ui, ctx: &egui::Context, area: Rect) {
         let Some(mut ex) = self.lib.explorer.take() else { return };
         self.poll_split(ctx, &mut ex);
-        ui.painter().rect_filled(area, 14.0, Color32::from_rgb(19, 19, 25));
+        ui.painter().rect_filled(area, 14.0, if theme::id() == theme::GLASS { Color32::from_rgb(19, 19, 25) } else { theme::panel() });
         let inner = area.shrink(12.0);
         let mut ui = ui.new_child(egui::UiBuilder::new().id_salt("explorer").max_rect(inner));
         ui.set_clip_rect(inner);
@@ -180,7 +180,7 @@ impl App {
                 }
                 ctx.request_repaint_after(Duration::from_millis(200));
             } else if !ex.msg.is_empty() {
-                ui.label(egui::RichText::new(&ex.msg).color(DIM));
+                ui.label(egui::RichText::new(&ex.msg).color(dim()));
             }
         });
         ui.add_space(8.0);
@@ -212,9 +212,9 @@ impl App {
                 round_line(ui.painter(), pts, 1.5, Color32::from_gray(170));
                 let hidden = name.starts_with('.');
                 folder_icon(ui.painter(), pos2(x + 22.0, r.center().y), if hidden { Color32::from_gray(90) } else { Color32::from_rgb(214, 178, 98) });
-                let col = if hidden { DIM } else { Color32::from_gray(230) };
+                let col = if hidden { dim() } else { Color32::from_gray(230) };
                 let tx = x + 34.0;
-                let font = FontId::proportional(13.5);
+                let font = theme::font(13.5);
                 let g = ui.painter().layout_no_wrap(name.clone(), font, col);
                 ui.painter().with_clip_rect(r.intersect(Rect::everything_right_of(tx - 1.0))).galley(pos2(tx, r.center().y - g.size().y / 2.0), g, col);
                 let on_arrow = resp.interact_pointer_pos().is_some_and(|pp| pp.x < arrow.right());
@@ -240,9 +240,9 @@ impl App {
         if let Some(dir) = ex.sel.clone() {
             let title = dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| dir.to_string_lossy().into_owned());
             fu.horizontal(|ui| {
-                ui.label(egui::RichText::new(&title).size(17.0).strong().color(Color32::WHITE));
+                ui.label(egui::RichText::new(&title).size(theme::ts(17.0)).strong().color(Color32::WHITE));
             });
-            fu.label(egui::RichText::new(dir.to_string_lossy()).small().color(DIM));
+            fu.label(egui::RichText::new(dir.to_string_lossy()).small().color(dim()));
             let entries: Vec<(PathBuf, String, bool, u64)> = ex.listing(&dir).iter().map(|e| (e.path.clone(), e.name.clone(), e.dir, e.size)).collect();
             let singles: Vec<PathBuf> = entries.iter().filter(|e| cue_songs.contains_key(&e.0)).map(|e| e.0.clone()).collect();
             fu.horizontal(|ui| {
@@ -266,7 +266,7 @@ impl App {
             let row_h = 26.0;
             egui::ScrollArea::vertical().id_salt(("ex_files_scroll", &dir)).auto_shrink([false, false]).show_rows(&mut fu, row_h, entries.len().max(1), |ui, range| {
                 if entries.is_empty() {
-                    ui.label(egui::RichText::new("This folder is empty.").color(DIM));
+                    ui.label(egui::RichText::new("This folder is empty.").color(dim()));
                     return;
                 }
                 for (path, name, is_dir, size) in &entries[range] {
@@ -281,12 +281,12 @@ impl App {
                     if *is_dir {
                         folder_icon(ui.painter(), ic, Color32::from_rgb(214, 178, 98));
                     } else if audio {
-                        note_icon(ui.painter(), ic, if known.is_some() || cue_n.is_some() { accent_bright() } else { DIM });
+                        note_icon(ui.painter(), ic, if known.is_some() || cue_n.is_some() { accent_bright() } else { dim() });
                     }
                     let size_t = if *is_dir { String::new() } else { human(*size) };
-                    let sg = ui.painter().layout_no_wrap(size_t, FontId::proportional(12.5), DIM);
+                    let sg = ui.painter().layout_no_wrap(size_t, theme::font(12.5), dim());
                     let right = r.right() - 8.0 - sg.size().x;
-                    ui.painter().galley(pos2(right, r.center().y - sg.size().y / 2.0), sg, DIM);
+                    ui.painter().galley(pos2(right, r.center().y - sg.size().y / 2.0), sg, dim());
                     // the file's name, then what Vibes knows of it
                     let info = if let Some(n) = cue_n {
                         format!("album in one file: {n} songs (CUE sheet)")
@@ -300,14 +300,14 @@ impl App {
                         String::new()
                     };
                     let room = right - r.left() - 40.0;
-                    let ng = ui.painter().layout_no_wrap(name.clone(), FontId::proportional(13.5), Color32::from_gray(232));
+                    let ng = ui.painter().layout_no_wrap(name.clone(), theme::font(13.5), Color32::from_gray(232));
                     let name_w = ng.size().x.min(if info.is_empty() { room } else { room * 0.62 });
                     let clip = ui.painter().with_clip_rect(Rect::from_min_max(pos2(r.left() + 30.0, r.top()), pos2(r.left() + 30.0 + name_w, r.bottom())));
                     clip.galley(pos2(r.left() + 30.0, r.center().y - ng.size().y / 2.0), ng, Color32::from_gray(232));
                     if !info.is_empty() {
                         let ix = r.left() + 30.0 + name_w + 14.0;
-                        let ig = ui.painter().layout_no_wrap(info, FontId::proportional(12.5), DIM);
-                        ui.painter().with_clip_rect(Rect::from_min_max(pos2(ix, r.top()), pos2(right - 10.0, r.bottom()))).galley(pos2(ix, r.center().y - ig.size().y / 2.0), ig, DIM);
+                        let ig = ui.painter().layout_no_wrap(info, theme::font(12.5), dim());
+                        ui.painter().with_clip_rect(Rect::from_min_max(pos2(ix, r.top()), pos2(right - 10.0, r.bottom()))).galley(pos2(ix, r.center().y - ig.size().y / 2.0), ig, dim());
                     }
                     if resp.double_clicked() {
                         if *is_dir {
@@ -353,11 +353,11 @@ impl App {
         let (mut yes, mut no) = (false, false);
         let modal = egui::Modal::new(egui::Id::new("split_ask")).frame(dialog_frame()).backdrop_color(Color32::from_black_alpha(120)).show(ctx, |ui| {
             ui.set_width(440.0);
-            ui.label(egui::RichText::new(format!("Split {name}?")).size(18.0).strong().color(Color32::WHITE));
+            ui.label(egui::RichText::new(format!("Split {name}?")).size(theme::ts(18.0)).strong().color(Color32::WHITE));
             ui.add_space(6.0);
             ui.label(format!("Each of its {} songs is written to a file of its own next to it, as FLAC: lossless, with its name, number and album filled in.", songs.len()));
             ui.add_space(4.0);
-            ui.label(egui::RichText::new(format!("The single file, its .cue sheet and rip log are kept, moved into a folder called \"{}\" beside the songs. The library leaves that folder out; delete it once you are happy with the songs.", crate::split::ORIGINAL)).color(DIM));
+            ui.label(egui::RichText::new(format!("The single file, its .cue sheet and rip log are kept, moved into a folder called \"{}\" beside the songs. The library leaves that folder out; delete it once you are happy with the songs.", crate::split::ORIGINAL)).color(dim()));
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if glass_button(ui, "Split it", true).clicked() {
@@ -476,7 +476,7 @@ impl App {
         let modal = egui::Modal::new(egui::Id::new("tidy_up")).frame(dialog_frame()).backdrop_color(Color32::from_black_alpha(120)).show(ctx, |ui| {
             ui.set_width(width);
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Tidy up the music folders").size(18.0).strong().color(Color32::WHITE));
+                ui.label(egui::RichText::new("Tidy up the music folders").size(theme::ts(18.0)).strong().color(Color32::WHITE));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if icon_button(ui, Icon::Close, false, false).on_hover_text("Close (Esc)").clicked() {
                         close = true;
@@ -486,7 +486,7 @@ impl App {
             ui.add_space(4.0);
             match td.step {
                 0 => {
-                    ui.label(egui::RichText::new("Every album gets a folder of its own named after it, and every song is named after itself. You see each change before anything is moved, and it can be undone.").color(DIM));
+                    ui.label(egui::RichText::new("Every album gets a folder of its own named after it, and every song is named after itself. You see each change before anything is moved, and it can be undone.").color(dim()));
                     ui.add_space(8.0);
                     if let Some(h) = td.here.clone() {
                         let hn = h.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -501,8 +501,8 @@ impl App {
                         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::click());
                         let t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.14);
                         glass_pill(ui.painter(), r, 14.0, t, None);
-                        ui.painter().text(r.left_top() + vec2(18.0, 14.0), egui::Align2::LEFT_TOP, title, FontId::proportional(15.5), Color32::WHITE);
-                        ui.painter().text(r.left_top() + vec2(18.0, 36.0), egui::Align2::LEFT_TOP, sub, FontId::proportional(12.5), DIM);
+                        ui.painter().text(r.left_top() + vec2(18.0, 14.0), egui::Align2::LEFT_TOP, title, theme::font(15.5), Color32::WHITE);
+                        ui.painter().text(r.left_top() + vec2(18.0, 36.0), egui::Align2::LEFT_TOP, sub, theme::font(12.5), dim());
                         resp.clicked()
                     };
                     if big(ui, "Default structure", "Folders:  Artist - Album (Year)      Songs:  Title - Artist") {
@@ -517,7 +517,7 @@ impl App {
                     }
                 }
                 1 => {
-                    ui.label(egui::RichText::new("Write how folders and songs are named. A / in the folder pattern makes a folder inside a folder, as {artist}/{album}.").color(DIM));
+                    ui.label(egui::RichText::new("Write how folders and songs are named. A / in the folder pattern makes a folder inside a folder, as {artist}/{album}.").color(dim()));
                     ui.add_space(8.0);
                     egui::Grid::new("tidy_pats").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
                         ui.label("Folders");
@@ -531,14 +531,14 @@ impl App {
                     for (tok, what) in tidy::TOKENS {
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new(tok).monospace().color(accent_bright()));
-                            ui.label(egui::RichText::new(what).small().color(DIM));
+                            ui.label(egui::RichText::new(what).small().color(dim()));
                         });
                     }
                     // what it makes of the first album
                     if let Some(a) = self.albums.first() {
                         let ins = tidy::AlbumIn { root: PathBuf::new(), artist: a.artist.clone(), name: a.name.clone(), tracks: a.tracks.iter().map(|&i| &self.tracks[i]).collect() };
                         ui.add_space(8.0);
-                        ui.label(egui::RichText::new("For example").small().color(DIM));
+                        ui.label(egui::RichText::new("For example").small().color(dim()));
                         ui.label(egui::RichText::new(tidy::example(&ins, &td.folder, &td.file)).color(Color32::WHITE));
                     }
                     ui.add_space(10.0);
@@ -566,7 +566,7 @@ impl App {
                         ui.label("Everything is named this way already: nothing to move.");
                     } else {
                         ui.label(format!("{} albums change: {folders} folders are renamed or made, {files} songs renamed.", td.plans.len()));
-                        ui.label(egui::RichText::new("Pictures, booklets and other files in an album's own folder move with it. Play counts, playlists and case art follow the songs.").small().color(DIM));
+                        ui.label(egui::RichText::new("Pictures, booklets and other files in an album's own folder move with it. Play counts, playlists and case art follow the songs.").small().color(dim()));
                     }
                     ui.add_space(6.0);
                     egui::ScrollArea::vertical().max_height(height).auto_shrink([false, true]).show(ui, |ui| {
@@ -581,7 +581,7 @@ impl App {
                                 ui.label(egui::RichText::new(format!("    {a}   ->   {b}")).small().color(Color32::from_gray(200)));
                             }
                             if p.files.len() > 8 {
-                                ui.label(egui::RichText::new(format!("    and {} more", p.files.len() - 8)).small().color(DIM));
+                                ui.label(egui::RichText::new(format!("    and {} more", p.files.len() - 8)).small().color(dim()));
                             }
                             ui.add_space(4.0);
                         }
@@ -666,10 +666,5 @@ impl App {
 
 /// The frame the explorer's dialogs sit in, like the other dialogs'.
 fn dialog_frame() -> egui::Frame {
-    egui::Frame::new()
-        .fill(Color32::from_rgba_unmultiplied(24, 24, 33, 248))
-        .stroke(Stroke::new(1.0, Color32::from_white_alpha(EDGE)))
-        .corner_radius(egui::CornerRadius::same(18))
-        .inner_margin(egui::Margin::same(18))
-        .shadow(egui::epaint::Shadow { offset: [0, 12], blur: 40, spread: 0, color: Color32::from_black_alpha(150) })
+    theme::dialog_frame(18)
 }

@@ -7,7 +7,11 @@ use std::process::Command;
 /// How Vibes introduces itself; MusicBrainz asks every program to say who it is.
 pub const AGENT: &str = concat!("Vibes/", env!("CARGO_PKG_VERSION"), " ( https://github.com/AlliedVera/Vibes-player )");
 
-fn curl(max_secs: u32) -> Command {
+/// Radio stations and their directory only hear which app is asking.
+const RADIO_AGENT: &str = concat!("Vibes/", env!("CARGO_PKG_VERSION"));
+
+fn quiet_curl() -> Command {
+    #[allow(unused_mut)]
     let mut c = Command::new("curl");
     #[cfg(windows)]
     {
@@ -15,6 +19,11 @@ fn curl(max_secs: u32) -> Command {
         // no console window flashing up
         c.creation_flags(0x0800_0000);
     }
+    c
+}
+
+fn curl(max_secs: u32) -> Command {
+    let mut c = quiet_curl();
     c.args(["--silent", "--show-error", "--location", "--fail", "--max-time"]).arg(max_secs.to_string()).arg("--user-agent").arg(AGENT);
     c
 }
@@ -40,6 +49,23 @@ pub fn get(url: &str) -> Result<Vec<u8>, String> {
 pub fn get_json(url: &str) -> Result<serde_json::Value, String> {
     let body = get(url)?;
     serde_json::from_slice(&body).map_err(|e| format!("unexpected answer: {e}"))
+}
+
+/// The body of a page that should answer soon, asked for by the plain name of the app only.
+pub fn get_quick(url: &str) -> Result<Vec<u8>, String> {
+    let mut c = curl(12);
+    c.args(["--user-agent", RADIO_AGENT, "--connect-timeout", "6", "--proto", "=https,http", "--max-filesize", "8000000"]).arg("--url").arg(url);
+    run(c)
+}
+
+/// A radio stream, headers first, for as long as it goes on. Song titles are asked for as well.
+pub fn stream(url: &str) -> Command {
+    let mut c = quiet_curl();
+    c.args(["--silent", "--show-error", "--location", "--max-redirs", "8", "--fail", "--include", "--no-buffer", "--connect-timeout", "10"]);
+    // a station that sends nothing for a while is gone
+    c.args(["--speed-limit", "1", "--speed-time", "20", "--proto", "=https,http", "--proto-redir", "=https,http"]);
+    c.args(["--user-agent", RADIO_AGENT, "--header", "Icy-MetaData: 1"]).arg("--url").arg(url);
+    c
 }
 
 /// Saves what is at `url` into the file `to`.

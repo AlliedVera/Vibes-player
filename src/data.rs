@@ -181,7 +181,7 @@ impl App {
     pub(super) fn data_folder_ui(&mut self, ui: &mut Ui) {
         let w = place();
         ui.label(egui::RichText::new("Data folder").strong());
-        ui.label(egui::RichText::new("Settings, EQ curves, playlists, case art, booklets, play counts and wear are all kept here. Move it somewhere safe, or to a shared folder on a server: point another Vibes at the same VibesData folder and it carries on with all of it.").small().color(DIM));
+        ui.label(egui::RichText::new("Settings, EQ curves, playlists, case art, booklets, play counts, wear, and the tempo and key of songs are all kept here. Move it somewhere safe, or to a shared folder on a server: point another Vibes at the same VibesData folder and it carries on with all of it.").small().color(dim()));
         if let Some(m) = &w.missing {
             ui.label(egui::RichText::new(format!("Couldn't find {}, so the default folder is in use.", m.display())).small().color(WARN));
         }
@@ -189,9 +189,9 @@ impl App {
             ui.horizontal(|ui| {
                 ui.add(egui::Label::new(egui::RichText::new(d.to_string_lossy()).small().color(accent_bright())).truncate());
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let what = if w.chosen { "chosen by you" } else { "the default" };
-                ui.label(egui::RichText::new(format!("{} case pictures  ·  {what}", art_count(d))).small().color(DIM));
+                ui.label(egui::RichText::new(format!("{} case pictures  ·  {what}", art_count(d))).small().color(dim()));
                 if ui.small_button(if cfg!(target_os = "macos") { "Show in Finder" } else { "Open" }).clicked() {
                     backup::open_in_files(d);
                 }
@@ -203,7 +203,7 @@ impl App {
             self.data_confirm(ui, &target);
         } else {
             ui.horizontal(|ui| {
-                if glass_button(ui, "Move or use a folder...", false).on_hover_text("Pick a place (a server folder, say): a VibesData folder is made there with everything in it. Or pick a VibesData folder to use the data in it").clicked() {
+                if glass_button(ui, "Change folder...", false).on_hover_text("Pick a place (a server folder, say): a VibesData folder is made there with everything in it. Or pick a VibesData folder to use the data in it").clicked() {
                     self.choose_data_folder();
                 }
                 if w.chosen && glass_button(ui, "Back to the default", false).clicked() {
@@ -246,16 +246,16 @@ impl App {
             .inner_margin(egui::Margin::same(12))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(egui::RichText::new("Switch to").small().color(DIM));
+                ui.label(egui::RichText::new("Switch to").small().color(dim()));
                 ui.add(egui::Label::new(egui::RichText::new(target.to_string_lossy()).color(accent_bright())).truncate());
                 ui.add_space(4.0);
                 if theirs {
                     ui.label(format!("This folder already has Vibes data in it, with {} case pictures.", art_count(target)));
                 } else {
                     ui.label(format!("Everything will be copied there: settings, EQ curves, playlists, play counts and wear, booklets and {mine} case pictures. The folder in use now stays as it is, as a spare copy."));
-                    ui.label(egui::RichText::new("For other computers to match it up, they need to reach the music by the same path (the same drive letter, or \\\\server\\Music).").small().color(DIM));
+                    ui.label(egui::RichText::new("For other computers to match it up, they need to reach the music by the same path (the same drive letter, or \\\\server\\Music).").small().color(dim()));
                 }
-                ui.label(egui::RichText::new("Vibes starts again to switch.").small().color(DIM));
+                ui.label(egui::RichText::new("Vibes starts again to switch.").small().color(dim()));
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     if theirs {
@@ -278,6 +278,7 @@ impl App {
             let Some(from) = cur else { return };
             let mut cfg = self.cfg.clone();
             cfg.last_album = self.current_album_key().unwrap_or_default();
+            self.analysis.save_now();
             if let Err(e) = copy_data(&from, target, &cfg) {
                 self.data_ui.msg = format!("Couldn't copy the data: {e}");
                 return;

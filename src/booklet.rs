@@ -118,9 +118,9 @@ impl App {
             let size = vec2((screen.width() - 80.0).max(300.0), (screen.height() - 80.0).max(240.0));
             ui.set_width(size.x);
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(format!("{title}  ·  booklet")).size(16.0).strong().color(Color32::WHITE));
+                ui.label(egui::RichText::new(format!("{title}  ·  booklet")).size(theme::ts(16.0)).strong().color(Color32::WHITE));
                 let at = if spread.len() > 1 { format!("Pages {}-{} of {n}", spread[0] + 1, spread[1] + 1) } else { format!("Page {} of {n}", spread[0] + 1) };
-                ui.label(egui::RichText::new(at).color(DIM));
+                ui.label(egui::RichText::new(at).color(dim()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if icon_button(ui, Icon::Close, false, false).on_hover_text("Close (Esc)").clicked() {
                         close = true;
@@ -159,7 +159,7 @@ impl App {
                         let card = Rect::from_center_size(slot.center(), vec2(260.0, 150.0));
                         ui.painter().rect_filled(card, 12.0, Color32::from_white_alpha(14));
                         let what = if pdf { "This page is a PDF" } else { "Can't show this page" };
-                        ui.painter().text(card.center() - vec2(0.0, 30.0), Align2::CENTER_CENTER, what, FontId::proportional(15.0), Color32::from_gray(225));
+                        ui.painter().text(card.center() - vec2(0.0, 30.0), Align2::CENTER_CENTER, what, theme::font(15.0), Color32::from_gray(225));
                         if pdf {
                             let b = Rect::from_center_size(card.center() + vec2(0.0, 18.0), vec2(220.0, 30.0));
                             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(b).layout(egui::Layout::top_down(egui::Align::Center)));

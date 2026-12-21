@@ -432,7 +432,7 @@ impl App {
         if let Some(p) = &mut self.backup.pending {
             let m = &p.manifest;
             ui.label(egui::RichText::new("Import").strong());
-            ui.label(egui::RichText::new(p.file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()).color(DIM));
+            ui.label(egui::RichText::new(p.file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()).color(dim()));
             let mut what = format!("Settings and {} case pictures", p.art);
             if m.songs > 0 {
                 what += &format!(", {} songs ({})", m.songs, human(m.song_bytes));

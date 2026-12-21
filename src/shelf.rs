@@ -141,7 +141,7 @@ fn album_menu(ui: &mut Ui, fmt: u8) -> Option<MenuAct> {
         ui.close();
     }
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("Comes on").color(DIM));
+        ui.label(egui::RichText::new("Comes on").color(dim()));
         for (i, f) in media::FORMATS.iter().enumerate() {
             if ui.selectable_label(fmt == i as u8, *f).clicked() {
                 act = Some(MenuAct::Format(i as u8));
@@ -324,7 +324,7 @@ fn thin(pts: &[Pos2]) -> bool {
 }
 
 /// Between two colours (premultiplied, so see-through ones blend right).
-fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
     Color32::from_rgba_premultiplied(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()), f(a.a(), b.a()))
 }
@@ -1090,7 +1090,7 @@ fn case_back_buttons(ui: &mut Ui, insert: Rect, ai: usize, fade: f32, note: Opti
     let used = c.min_rect();
     p.set(behind_left, backing(used));
     if let Some(n) = note {
-        let g = p.layout_no_wrap(n.to_string(), FontId::proportional(12.5), Color32::from_gray(225).gamma_multiply(fade));
+        let g = p.layout_no_wrap(n.to_string(), theme::font(12.5), Color32::from_gray(225).gamma_multiply(fade));
         let at = pos2(used.left() + 2.0, used.top() - 12.0 - g.size().y);
         p.rect_filled(Rect::from_min_size(at, g.size()).expand2(vec2(8.0, 4.0)), 8.0, Color32::from_black_alpha((150.0 * fade) as u8));
         p.galley(at, g, Color32::WHITE);
@@ -1293,7 +1293,16 @@ const FORMAT_SHELVES: [&str; 3] = ["CDs", "Cassettes", "Records"];
 const WALL_R: f32 = 14.0;
 
 fn paint_wall(p: &egui::Painter, r: Rect) {
-    p.rect_filled(r, WALL_R, Color32::from_rgba_unmultiplied(20, 16, 14, 215));
+    let fill = match theme::id() {
+        theme::AERO => Color32::from_rgba_unmultiplied(8, 50, 96, 190),
+        theme::PIXEL => Color32::from_rgb(20, 18, 38),
+        theme::MIDNIGHT => Color32::from_rgb(10, 10, 11),
+        _ => Color32::from_rgba_unmultiplied(20, 16, 14, 215),
+    };
+    p.rect_filled(r, WALL_R, fill);
+    if theme::id() != theme::GLASS {
+        return; // boards are for the wooden shelves
+    }
     // faint vertical boards, kept clear of the rounded corners
     let mut x = r.left() + 120.0;
     let mut i = 1;
@@ -1308,18 +1317,29 @@ fn paint_plank(p: &egui::Painter, left: f32, right: f32, top: f32, h: f32) {
     // the shadow it throws on the wall
     p.rect_filled(Rect::from_min_max(pos2(left, top + h), pos2(right, top + h + 12.0)), 0.0, Color32::from_black_alpha(55));
     // top surface, then the front edge
-    p.rect_filled(Rect::from_min_max(pos2(left, top - 5.0), pos2(right, top)), 0.0, Color32::from_rgb(92, 66, 46));
+    // wood, glass, bricks or plain metal, as the look asks for
+    let c = Color32::from_rgb;
+    let [upper, face, lip, under] = match theme::id() {
+        theme::AERO => [c(150, 212, 240), c(58, 146, 206), c(222, 244, 255), c(20, 84, 144)],
+        theme::PIXEL => [c(124, 116, 190), c(84, 74, 150), c(170, 164, 226), c(44, 38, 88)],
+        theme::MIDNIGHT => [c(44, 44, 48), c(30, 30, 33), c(66, 66, 72), c(18, 18, 20)],
+        _ => [c(92, 66, 46), c(74, 52, 36), c(120, 90, 64), c(48, 33, 23)],
+    };
+    p.rect_filled(Rect::from_min_max(pos2(left, top - 5.0), pos2(right, top)), 0.0, upper);
     let front = Rect::from_min_max(pos2(left, top), pos2(right, top + h));
     let mut mesh = egui::Mesh::default();
-    mesh.add_colored_rect(front, Color32::from_rgb(74, 52, 36));
+    mesh.add_colored_rect(front, face);
     p.add(Shape::mesh(mesh));
-    p.rect_filled(Rect::from_min_max(front.min, pos2(right, top + 2.0)), 0.0, Color32::from_rgb(120, 90, 64));
-    p.rect_filled(Rect::from_min_max(pos2(left, top + h - 2.0), front.max), 0.0, Color32::from_rgb(48, 33, 23));
+    p.rect_filled(Rect::from_min_max(front.min, pos2(right, top + 2.0)), 0.0, lip);
+    if theme::aero() {
+        theme::shine(p, front, 0.0, 0.7);
+    }
+    p.rect_filled(Rect::from_min_max(pos2(left, top + h - 2.0), front.max), 0.0, under);
 }
 
 /// A card standing between the cases, with the letter on a tab that sticks up above them.
 fn paint_divider(p: &egui::Painter, r: Rect, label: &str, col: Color32) {
-    let galley = p.layout_no_wrap(label.to_string(), FontId::proportional(14.0), text_on(col));
+    let galley = p.layout_no_wrap(label.to_string(), theme::font(14.0), text_on(col));
     let tw = (galley.size().x + 12.0).max(r.width());
     let tab = Rect::from_min_size(pos2(r.center().x - tw / 2.0, r.top() - 18.0), vec2(tw, 22.0));
     let card = Rect::from_min_max(pos2(r.center().x - 4.0, r.top()), pos2(r.center().x + 4.0, r.bottom()));
@@ -1495,12 +1515,18 @@ impl App {
     }
 
     fn request_cover(&mut self, ai: usize) {
+        self.lib.visible.insert(self.albums[ai].key.clone());
+        self.want_cover(ai);
+    }
+
+    /// Has an album's cover loaded, wherever the album is.
+    pub(super) fn want_cover(&mut self, ai: usize) {
         let key = self.albums[ai].key.clone();
-        self.lib.visible.insert(key.clone());
         if self.covers.contains_key(&key) {
             return;
         }
         let paths = self.albums[ai].tracks.iter().take(3).map(|&t| self.tracks[t].path.clone()).collect();
+        self.cover_center.store(usize::MAX, Ordering::Relaxed);
         self.covers.insert(key.clone(), Cover::Pending);
         let _ = self.cover_tx.send(CoverRequest { album: ai, key, paths });
     }
@@ -1637,7 +1663,7 @@ impl App {
             1 => self.shelf_view(&mut child, ctx, content, 1),
             _ => self.shelf_view(&mut child, ctx, content, 0),
         }
-        ui.painter().rect_stroke(content, 14.0, Stroke::new(1.0, Color32::from_white_alpha(EDGE)), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(content, 14.0, theme::edge(), egui::StrokeKind::Inside);
 
         if sw > 1.0 {
             let mut pu = ui.new_child(egui::UiBuilder::new().id_salt("setlist").max_rect(panel));
@@ -1683,7 +1709,7 @@ impl App {
             right.push(format!("Found online ({found})"));
         }
         let right_w = w(ui, &right.iter().map(String::as_str).collect::<Vec<_>>());
-        let title_w = ui.painter().layout_no_wrap("Library".into(), FontId::proportional(18.0), Color32::WHITE).size().x + sp + 8.0;
+        let title_w = ui.painter().layout_no_wrap("Library".into(), theme::font(18.0), Color32::WHITE).size().x + sp + 8.0;
         let start_w = 34.0 + sp + title_w;
         let view_w = w(ui, &[&look_l, &format!("{sort_l}      "), &show_l]) + 8.0;
         let menu_w = pill_w(ui, "View      ") + sp + 8.0;
@@ -1704,7 +1730,7 @@ impl App {
                 self.set_view(ctx, v);
             }
             if fold < 2 {
-                ui.label(egui::RichText::new("Library").size(18.0).strong().color(Color32::WHITE));
+                ui.label(egui::RichText::new("Library").size(theme::ts(18.0)).strong().color(Color32::WHITE));
                 ui.add_space(8.0);
             }
             if fold == 0 {
@@ -1736,7 +1762,7 @@ impl App {
                 let m = glass_menu(ui, "View", self.cfg.lib_format > 0).on_hover_text("How the albums are shown and sorted");
                 egui::Popup::menu(&m).show(|ui| {
                     ui.set_min_width(230.0);
-                    ui.label(egui::RichText::new("Look").small().color(DIM));
+                    ui.label(egui::RichText::new("Look").small().color(dim()));
                     for (i, md) in MODES.iter().enumerate() {
                         if ui.selectable_label(!exploring && self.cfg.lib_mode == i as u8, *md).clicked() {
                             self.cfg.lib_mode = i as u8;
@@ -1747,7 +1773,7 @@ impl App {
                     ui.separator();
                     self.sort_choices(ui);
                     ui.separator();
-                    ui.label(egui::RichText::new("Show").small().color(DIM));
+                    ui.label(egui::RichText::new("Show").small().color(dim()));
                     self.show_choices(ui);
                 });
                 ui.add_space(8.0);
@@ -1771,9 +1797,9 @@ impl App {
                 }
                 let shown = if self.cfg.lib_format > 0 { format!("{} of {} albums", self.lib.order.len(), self.albums.len()) } else { format!("{} albums", self.albums.len()) };
                 // left out when the window is too narrow for it next to the buttons
-                let tw = ui.painter().layout_no_wrap(shown.clone(), egui::TextStyle::Body.resolve(ui.style()), DIM).size().x;
+                let tw = ui.painter().layout_no_wrap(shown.clone(), egui::TextStyle::Body.resolve(ui.style()), dim()).size().x;
                 if ui.available_width() > tw + 12.0 {
-                    ui.label(egui::RichText::new(shown).color(DIM));
+                    ui.label(egui::RichText::new(shown).color(dim()));
                 }
             });
         });
@@ -1791,7 +1817,7 @@ impl App {
     /// The sort menu: what to sort by, which way, a row per letter or decade, and how the
     /// formats share the shelves.
     fn sort_choices(&mut self, ui: &mut Ui) {
-        ui.label(egui::RichText::new("Sort by").small().color(DIM));
+        ui.label(egui::RichText::new("Sort by").small().color(dim()));
         for (i, s) in SORTS.iter().enumerate() {
             if ui.selectable_label(self.cfg.lib_sort == i as u8, *s).clicked() {
                 self.cfg.lib_sort = i as u8;
@@ -1814,7 +1840,7 @@ impl App {
             (_, false) => "Z to A",
             (_, true) => "A to Z",
         };
-        ui.label(egui::RichText::new("Order").small().color(DIM));
+        ui.label(egui::RichText::new("Order").small().color(dim()));
         let _ = ui.selectable_label(true, dir);
         if ui.selectable_label(false, other).clicked() {
             self.cfg.lib_desc = !self.cfg.lib_desc;
@@ -1825,7 +1851,7 @@ impl App {
         }
         if self.cfg.lib_format == 0 {
             ui.separator();
-            ui.label(egui::RichText::new("CDs, cassettes and records").small().color(DIM));
+            ui.label(egui::RichText::new("CDs, cassettes and records").small().color(dim()));
             if ui.selectable_label(!self.cfg.lib_mix, "Each on shelves of its own").clicked() {
                 self.cfg.lib_mix = false;
             }
@@ -1856,33 +1882,43 @@ impl App {
     fn zoom_buttons(&mut self, ui: &mut Ui, area: Rect) {
         let pill = Rect::from_min_size(pos2(area.right() - 14.0 - 12.0 - 172.0, area.bottom() - 12.0 - 32.0), vec2(172.0, 32.0));
         let p = ui.painter();
-        p.rect_filled(pill, 16.0, Color32::from_rgba_unmultiplied(20, 18, 16, 215));
-        p.rect_stroke(pill, 16.0, Stroke::new(1.0, Color32::from_white_alpha(30)), egui::StrokeKind::Inside);
+        p.rect_filled(pill, 16.0, theme::dialog());
+        p.rect_stroke(pill, 16.0, theme::edge(), egui::StrokeKind::Inside);
         let z = &mut self.cfg.lib_zoom;
         let step = |z: &mut f32, up: bool| *z = (if up { *z * 1.15 } else { *z / 1.15 }).clamp(ZOOM_MIN, ZOOM_MAX);
-        let mut c = ui.new_child(egui::UiBuilder::new().max_rect(pill.shrink2(vec2(4.0, 2.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
-        c.spacing_mut().item_spacing.x = 4.0;
-        c.spacing_mut().slider_width = 92.0;
-        let round = |c: &mut Ui, text: &str, tip: &str| {
-            let b = egui::Button::new(egui::RichText::new(text).size(17.0).color(Color32::from_gray(225))).frame(false).min_size(vec2(26.0, 26.0));
-            let r = c.add(b).on_hover_text(tip);
-            if r.hovered() {
-                c.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        // a round button at each end, drawn the same way so they match, and the slider between them
+        let round = |ui: &mut Ui, r: Rect, plus: bool, tip: &str| {
+            let resp = ui.interact(r, ui.id().with(("zoom_btn", plus)), Sense::click()).on_hover_text(tip);
+            let p = ui.painter();
+            if resp.hovered() {
+                p.circle_filled(r.center(), 12.0, Color32::from_white_alpha(18));
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
-            r.clicked()
+            let (c, k, st) = (r.center(), 5.5, Stroke::new(1.8, Color32::from_gray(225)));
+            p.line_segment([c - vec2(k, 0.0), c + vec2(k, 0.0)], st);
+            if plus {
+                p.line_segment([c - vec2(0.0, k), c + vec2(0.0, k)], st);
+            }
+            resp.clicked()
         };
-        if round(&mut c, "\u{2212}", "Further away (Ctrl + wheel)") {
+        let side = 28.0;
+        let minus_r = Rect::from_center_size(pos2(pill.left() + 4.0 + side / 2.0, pill.center().y), Vec2::splat(side));
+        let plus_r = Rect::from_center_size(pos2(pill.right() - 4.0 - side / 2.0, pill.center().y), Vec2::splat(side));
+        if round(ui, minus_r, false, "Further away (Ctrl + wheel)") {
             step(z, false);
         }
+        if round(ui, plus_r, true, "Closer (Ctrl + wheel)") {
+            step(z, true);
+        }
+        let track = Rect::from_min_max(pos2(minus_r.right() + 6.0, pill.top()), pos2(plus_r.left() - 6.0, pill.bottom()));
+        let mut c = ui.new_child(egui::UiBuilder::new().max_rect(track).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        c.spacing_mut().slider_width = track.width();
         let s = c.add(egui::Slider::new(z, ZOOM_MIN..=ZOOM_MAX).logarithmic(true).show_value(false)).on_hover_text("How close the shelves are");
         if s.hovered() {
             c.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         if s.double_clicked() {
             *z = 1.0;
-        }
-        if round(&mut c, "+", "Closer (Ctrl + wheel)") {
-            step(z, true);
         }
     }
 
@@ -1945,9 +1981,9 @@ impl App {
             Some(Drag::Album(a)) => Some(a),
             _ => None,
         };
-        // over a record bin the wheel flips through it rather than scrolling the shelves
-        // only a sideways scroll (or Shift and the wheel) flips through a bin; the wheel itself scrolls the shelves
-        let over_bin = ctx.input(|i| i.smooth_scroll_delta.x != 0.0) && ctx.pointer_hover_pos().is_some_and(|pp| area.contains(pp) && self.lib.bin_rects.iter().any(|r| r.contains(pp)));
+        // over a bin of several records the wheel flips through them; over a single record it
+        // scrolls the shelves like anywhere else
+        let over_bin = ctx.pointer_hover_pos().is_some_and(|pp| area.contains(pp) && self.lib.bin_rects.iter().any(|r| r.contains(pp)));
         self.lib.bin_rects.clear();
 
         let mut clicked: Option<(usize, Rect, f32)> = None;
@@ -1984,7 +2020,7 @@ impl App {
                     match it.slot {
                         Slot::Header(ref label) => {
                             // the name of these shelves, on the wall above them
-                            let g = p.layout_no_wrap(label.clone(), FontId::proportional(15.0), Color32::from_rgb(236, 220, 196));
+                            let g = p.layout_no_wrap(label.clone(), theme::font(15.0), Color32::from_rgb(236, 220, 196));
                             let y = r.center().y;
                             let end = r.left() + g.size().x;
                             p.galley(pos2(r.left(), y - g.size().y / 2.0), g, Color32::WHITE);
@@ -1993,7 +2029,7 @@ impl App {
                         Slot::Divider(ref label) => {
                             if flat {
                                 // a label tacked to the shelf edge under the pile
-                                let g = p.layout_no_wrap(label.clone(), FontId::proportional(13.0), Color32::from_gray(35));
+                                let g = p.layout_no_wrap(label.clone(), theme::font(13.0), Color32::from_gray(35));
                                 let tag = Rect::from_min_size(pos2(r.left(), r.top()), vec2(g.size().x + 14.0, r.height()));
                                 p.rect_filled(tag, 3.0, Color32::from_rgb(214, 200, 172));
                                 p.galley(tag.center() - g.size() / 2.0, g, Color32::from_gray(35));
@@ -2012,7 +2048,9 @@ impl App {
                             let ai = list[cur];
                             let id = ui.id().with(("bin", first));
                             let resp = ui.interact(r, id, if interactive { Sense::click_and_drag() } else { Sense::hover() });
-                            self.lib.bin_rects.push(r.intersect(area));
+                            if n > 1 {
+                                self.lib.bin_rects.push(r.intersect(area));
+                            }
                             let hov = resp.hovered() && interactive && self.lib.drag.is_none();
                             let lift = ctx.animate_bool_with_time(id, hov, 0.12);
                             // the records behind, their tops showing over the one in front
@@ -2043,13 +2081,13 @@ impl App {
                                 paint_case(&p, &CaseBox::of(rr.center(), rr.height(), phi, VINYL, look.records), &look, 0.88 + 0.12 * lift);
                             }
                             if n > 1 {
-                                let g = p.layout_no_wrap(format!("{} / {n}", cur + 1), FontId::proportional(11.5), Color32::WHITE);
+                                let g = p.layout_no_wrap(format!("{} / {n}", cur + 1), theme::font(11.5), Color32::WHITE);
                                 let pill = Rect::from_min_size(pos2(r.right() - g.size().x - 22.0, r.top() + 8.0), g.size() + vec2(12.0, 6.0));
                                 p.rect_filled(pill, 8.0, Color32::from_black_alpha(150));
                                 p.galley(pill.min + vec2(6.0, 3.0), g, Color32::WHITE);
                             }
                             if hov && n > 1 {
-                                self.lib.wheel += ctx.input(|i| i.smooth_scroll_delta.x);
+                                self.lib.wheel += ctx.input(|i| i.smooth_scroll_delta.y + i.smooth_scroll_delta.x);
                                 let mut c = cur;
                                 while self.lib.wheel > 30.0 {
                                     c = (c + n - 1) % n;
@@ -2076,7 +2114,7 @@ impl App {
                             });
                             if hov {
                                 let a = &self.albums[ai];
-                                let more = if n > 1 { format!("\nShift + scroll to flip through {n} records") } else { String::new() };
+                                let more = if n > 1 { format!("\nScroll to flip through {n} records") } else { String::new() };
                                 resp.on_hover_text(format!("{}\n{}{more}", a.name, a.artist));
                             }
                         }
@@ -2112,7 +2150,7 @@ impl App {
                                 // label strip on the shelf edge
                                 let lab = Rect::from_min_max(pos2(r.left(), r.bottom() + 5.0), pos2(r.right(), r.bottom() + 5.0 + plank - 2.0));
                                 let a = &self.albums[ai];
-                                elided(&p, pos2(lab.left() + 2.0, lab.center().y), &a.name, 11.0, Color32::from_rgb(236, 220, 196), lab.width() - 4.0);
+                                elided(&p, pos2(lab.left() + 2.0, lab.center().y), &a.name, theme::ts(11.0), Color32::from_rgb(236, 220, 196), lab.width() - 4.0);
                             }
                             if resp.clicked() {
                                 let phi = if spines { FRAC_PI_2 } else { ((r.center().x - area.center().x) / (area.width() * 0.5)).clamp(-1.0, 1.0) * 0.3 };
@@ -2151,8 +2189,8 @@ impl App {
                 let a = &self.albums[ai];
                 let cap = Rect::from_min_size(pos2(pr.left(), pr.bottom() + 4.0), vec2(pr.width().max(160.0), 36.0));
                 top.rect_filled(cap, 6.0, Color32::from_black_alpha(190));
-                elided(&top, pos2(cap.left() + 8.0, cap.top() + 10.0), &a.name, 13.0, Color32::WHITE, cap.width() - 16.0);
-                elided(&top, pos2(cap.left() + 8.0, cap.top() + 26.0), &a.artist, 12.0, DIM, cap.width() - 16.0);
+                elided(&top, pos2(cap.left() + 8.0, cap.top() + 10.0), &a.name, theme::ts(13.0), Color32::WHITE, cap.width() - 16.0);
+                elided(&top, pos2(cap.left() + 8.0, cap.top() + 26.0), &a.artist, theme::ts(12.0), dim(), cap.width() - 16.0);
             }
         });
 
@@ -2213,7 +2251,7 @@ impl App {
             spine_text(p, pos2(band.center().x, band.top() + band.height() * 0.42), &look.label, (band.width() * 0.38).max(11.5), fg, band.height() * 0.78);
             let year = self.lib.meta[ai].year;
             if year > 0 {
-                p.text(pos2(band.center().x, band.bottom() - 8.0), Align2::CENTER_CENTER, format!("{:02}", year % 100), FontId::proportional(9.5), fg.gamma_multiply(0.8));
+                p.text(pos2(band.center().x, band.bottom() - 8.0), Align2::CENTER_CENTER, format!("{:02}", year % 100), theme::font(9.5), fg.gamma_multiply(0.8));
             }
         }
         // highlight down the rounded hinge
@@ -2302,7 +2340,7 @@ impl App {
     fn empty_library(&mut self, ui: &mut Ui, area: Rect) {
         let p = ui.painter().clone();
         let msg = if self.scan.is_some() { "Scanning..." } else { "No albums yet" };
-        p.text(area.center() - vec2(0.0, 30.0), Align2::CENTER_CENTER, msg, FontId::proportional(16.0), Color32::from_gray(220));
+        p.text(area.center() - vec2(0.0, 30.0), Align2::CENTER_CENTER, msg, theme::font(16.0), Color32::from_gray(220));
         if self.scan.is_none() {
             let b = Rect::from_center_size(area.center() + vec2(0.0, 10.0), vec2(200.0, 30.0));
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(b).layout(egui::Layout::top_down(egui::Align::Center)));
@@ -2310,7 +2348,7 @@ impl App {
                 self.start_demo(ui.ctx());
             }
             if self.demo.is_some() {
-                p.text(area.center() + vec2(0.0, 44.0), Align2::CENTER_CENTER, "Making demo albums...", FontId::proportional(13.0), DIM);
+                p.text(area.center() + vec2(0.0, 44.0), Align2::CENTER_CENTER, "Making demo albums...", theme::font(13.0), dim());
             } else if self.cfg.folders.is_empty() {
                 // a new copy of Vibes: carry on from an earlier one's data folder
                 c.add_space(6.0);
@@ -2318,7 +2356,7 @@ impl App {
                     self.use_earlier_data(ui.ctx());
                 }
                 if !self.data_msg().is_empty() {
-                    c.label(egui::RichText::new(self.data_msg()).small().color(DIM));
+                    c.label(egui::RichText::new(self.data_msg()).small().color(dim()));
                 }
             }
         }
@@ -2583,14 +2621,14 @@ impl App {
         child.set_opacity(fade);
         let playing = self.audio.has_track().then(|| self.queue.get(self.qi).map(|t| t.path.clone())).flatten();
         child.vertical(|ui| {
-            ui.label(egui::RichText::new(&name).size(22.0).strong().color(Color32::WHITE));
+            ui.label(egui::RichText::new(&name).size(theme::ts(22.0)).strong().color(Color32::WHITE));
             let mut sub = artist.clone();
             if meta.year > 0 {
                 sub += &format!("  ·  {}", meta.year);
             }
             sub += &format!("  ·  {} songs  ·  {}", ids.len(), fmt_time(meta.secs as f32));
             sub += &format!("  ·  played {}×", self.album_plays(ai));
-            ui.label(egui::RichText::new(sub).size(13.0).color(Color32::from_gray(190)));
+            ui.label(egui::RichText::new(sub).size(theme::ts(13.0)).color(Color32::from_gray(190)));
             ui.add_space(6.0);
             // leave the bottom free for the buttons in the corners
             let list_h = (ui.available_height() - 44.0).max(0.0);
@@ -2606,29 +2644,44 @@ impl App {
                     let pp = ui.painter();
                     let col = if is_cur { accent_bright() } else { Color32::from_gray(232) };
                     let num = if t.track > 0 { t.track } else { n as u32 + 1 };
-                    pp.text(pos2(row.left() + 24.0, row.center().y), Align2::RIGHT_CENTER, num.to_string(), FontId::proportional(13.0), Color32::from_gray(150));
-                    let tr = pp.text(pos2(row.right() - 6.0, row.center().y), Align2::RIGHT_CENTER, fmt_time(t.secs as f32), FontId::proportional(13.0), Color32::from_gray(150));
+                    pp.text(pos2(row.left() + 24.0, row.center().y), Align2::RIGHT_CENTER, num.to_string(), theme::font(13.0), Color32::from_gray(150));
+                    let tr = pp.text(pos2(row.right() - 6.0, row.center().y), Align2::RIGHT_CENTER, fmt_time(t.secs as f32), theme::font(13.0), Color32::from_gray(150));
                     // how often it was played, in a column of its own left of the time
                     let plays = self.plays_of(ti);
                     let x = tr.left() - 14.0;
                     let shade = if plays > 0 { 150 } else { 95 };
-                    pp.text(pos2(x, row.center().y), Align2::RIGHT_CENTER, format!("{plays}×"), FontId::proportional(12.5), Color32::from_gray(shade));
-                    let tr = Rect::from_min_max(pos2(x - 40.0, tr.top()), tr.max);
+                    pp.text(pos2(x, row.center().y), Align2::RIGHT_CENTER, format!("{plays}×"), theme::font(12.5), Color32::from_gray(shade));
+                    let mut tr = Rect::from_min_max(pos2(x - 40.0, tr.top()), tr.max);
                     let x = row.left() + 34.0;
+                    // tempo and key in columns left of that; just the numbers when it is narrow
+                    if let Some((bpm, key)) = self.analysis.peek(t).map(|f| f.columns()).filter(|_| row.width() > 290.0) {
+                        let wide = row.width() > 400.0;
+                        let key_x = row.right() - if wide { 98.0 } else { 82.0 };
+                        let bpm_x = key_x - if wide { 38.0 } else { 32.0 };
+                        let bpm = if wide { format!("{bpm} BPM") } else { bpm };
+                        pp.text(pos2(key_x, row.center().y), Align2::RIGHT_CENTER, key, theme::font(12.5), accent_bright());
+                        let b = pp.text(pos2(bpm_x, row.center().y), Align2::RIGHT_CENTER, bpm, theme::font(12.5), Color32::from_gray(150));
+                        tr.min.x = b.left().min(bpm_x - 22.0);
+                    }
                     if is_cur {
                         pp.circle_filled(pos2(row.left() + 6.0, row.center().y), 3.0, accent_bright());
                     }
-                    elided(pp, pos2(x, row.center().y), &t.title, 14.5, col, tr.left() - 10.0 - x);
+                    elided(pp, pos2(x, row.center().y), &t.title, theme::ts(14.5), col, tr.left() - 10.0 - x);
                     if resp.clicked() {
                         act.play = Some(n);
                     }
                     if resp.drag_started() {
                         act.drag = Some(ti);
                     }
-                    resp.on_hover_text("Click to play, drag onto the playlist");
+                    resp.on_hover_text(format!("Click to play, drag onto the playlist{}", self.found_line(ti)));
                 }
             });
         });
+    }
+
+    /// A second line for a song's tip: its tempo, key and form, once they are known.
+    fn found_line(&self, ti: usize) -> String {
+        self.analysis.peek(&self.tracks[ti]).map_or(String::new(), |f| format!("\n{}", f.long()))
     }
 
     /// Where the songs are on the back of an open case at `r`: around all the marked songs on a
@@ -2667,7 +2720,7 @@ impl App {
         let a = &self.albums[ai];
         let songs = a.tracks.iter().enumerate().map(|(n, &ti)| {
             let t = &self.tracks[ti];
-            (if t.track > 0 { t.track } else { n as u32 + 1 }, t.title.clone(), t.secs as f32)
+            (if t.track > 0 { t.track } else { n as u32 + 1 }, t.title.clone(), t.secs as f32, self.analysis.peek(t).map(|f| f.columns()))
         });
         gen_art::BackInfo {
             name: a.name.clone(),
@@ -2697,7 +2750,7 @@ impl App {
             if resp.drag_started() {
                 act.drag = ids.get(n).copied();
             }
-            resp.on_hover_text(format!("Play {}  ·  drag onto the playlist", info.songs[n].1));
+            resp.on_hover_text(format!("Play {}  ·  drag onto the playlist{}", info.songs[n].1, ids.get(n).map_or(String::new(), |&ti| self.found_line(ti))));
         }
     }
 
@@ -2722,7 +2775,7 @@ impl App {
         });
         for (i, s) in spots.iter().enumerate() {
             if std::env::var("VIBES_SHOW_SPOTS").is_ok() {
-                p.add(Shape::closed_line(s.quad_padded(insert, pad).to_vec(), Stroke::new(2.0, Color32::YELLOW)));
+                p.add(Shape::closed_line(s.outline(insert, pad), Stroke::new(2.0, Color32::YELLOW)));
             }
             if under != Some(i) {
                 continue;
@@ -2741,7 +2794,7 @@ impl App {
             if resp.drag_started() {
                 act.drag = Some(ti);
             }
-            resp.on_hover_text(format!("Play {}  ·  drag onto the playlist", s.title));
+            resp.on_hover_text(format!("Play {}  ·  drag onto the playlist{}", s.title, self.found_line(ti)));
         }
     }
     // ---- what is inside -----------------------------------------------------
@@ -2824,7 +2877,7 @@ impl App {
                 let row = Rect::from_center_size(pos2(area.center().x, area.top() + 24.0), vec2(area.width() - 40.0, 30.0));
                 let mut c = ui.new_child(egui::UiBuilder::new().id_salt(("media_pick", ai)).max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)));
                 c.set_opacity(fade);
-                let widths: f32 = labels.iter().map(|l| c.painter().layout_no_wrap(l.clone(), FontId::proportional(14.0), Color32::WHITE).size().x + 30.0).sum();
+                let widths: f32 = labels.iter().map(|l| c.painter().layout_no_wrap(l.clone(), theme::font(14.0), Color32::WHITE).size().x + 30.0).sum();
                 c.add_space(((row.width() - widths) / 2.0).max(0.0));
                 for (k, l) in labels.iter().enumerate() {
                     if glass_button(&mut c, l, k == on).clicked() {
@@ -2842,7 +2895,7 @@ impl App {
             VINYL => "Put it back in the sleeve",
             _ => "Close the case",
         };
-        let w = c.painter().layout_no_wrap(back.to_string(), FontId::proportional(14.0), Color32::WHITE).size().x + 30.0 + if booklet { 100.0 } else { 0.0 };
+        let w = c.painter().layout_no_wrap(back.to_string(), theme::font(14.0), Color32::WHITE).size().x + 30.0 + if booklet { 100.0 } else { 0.0 };
         c.add_space(((row.width() - w) / 2.0).max(0.0));
         if glass_button(&mut c, back, false).on_hover_text("Esc").clicked() {
             act.put_back = true;
@@ -3160,7 +3213,7 @@ impl App {
     /// The songs of one side, clickable and draggable onto the setlist, in two columns when long.
     fn side_songs(&mut self, ui: &mut Ui, ctx: &egui::Context, rect: Rect, ai: usize, songs: &[usize], now: bool, act: &mut SceneAct) {
         if rect.height() >= 22.0 && songs.is_empty() {
-            ui.painter().text(pos2(rect.center().x, rect.top() + 12.0), Align2::CENTER_CENTER, "Nothing on this side", FontId::proportional(13.0), DIM);
+            ui.painter().text(pos2(rect.center().x, rect.top() + 12.0), Align2::CENTER_CENTER, "Nothing on this side", theme::font(13.0), dim());
         }
         if rect.height() < 22.0 || songs.is_empty() {
             return;
@@ -3187,9 +3240,9 @@ impl App {
             let cur = now && playing.as_ref() == Some(&t.path);
             let col = if cur { accent_bright() } else { Color32::from_gray(225) };
             let num = if t.track > 0 { t.track } else { nn as u32 + 1 };
-            p.text(pos2(cell.left() + 22.0, cell.center().y), Align2::RIGHT_CENTER, num.to_string(), FontId::proportional(12.5), DIM);
-            let tr = p.text(pos2(cell.right() - 4.0, cell.center().y), Align2::RIGHT_CENTER, fmt_time(t.secs as f32), FontId::proportional(12.5), DIM);
-            elided(&p, pos2(cell.left() + 30.0, cell.center().y), &t.title, 13.5, col, tr.left() - 8.0 - cell.left() - 30.0);
+            p.text(pos2(cell.left() + 22.0, cell.center().y), Align2::RIGHT_CENTER, num.to_string(), theme::font(12.5), dim());
+            let tr = p.text(pos2(cell.right() - 4.0, cell.center().y), Align2::RIGHT_CENTER, fmt_time(t.secs as f32), theme::font(12.5), dim());
+            elided(&p, pos2(cell.left() + 30.0, cell.center().y), &t.title, theme::ts(13.5), col, tr.left() - 8.0 - cell.left() - 30.0);
             if resp.clicked() {
                 act.play = Some(nn);
             }
@@ -3205,8 +3258,8 @@ impl App {
         let p = ui.painter().clone();
         let over = self.lib.drag.is_some() && ctx.pointer_hover_pos().map(|pp| panel.contains(pp)).unwrap_or(false);
         let glow = ctx.animate_bool_with_time(egui::Id::new("setlist_glow"), over, 0.12);
-        p.rect_filled(panel, 16.0, Color32::from_rgba_unmultiplied(22, 22, 32, 225));
-        let edge = if glow > 0.0 { Stroke::new(1.0 + glow, accent_bright().gamma_multiply(0.4 + 0.6 * glow)) } else { Stroke::new(1.0, Color32::from_white_alpha(EDGE)) };
+        p.rect_filled(panel, 16.0, if theme::id() == theme::GLASS { Color32::from_rgba_unmultiplied(22, 22, 32, 225) } else { theme::frame(16).fill });
+        let edge = if glow > 0.0 { Stroke::new(1.0 + glow, accent_bright().gamma_multiply(0.4 + 0.6 * glow)) } else { theme::edge() };
         p.rect_stroke(panel, 16.0, edge, egui::StrokeKind::Inside);
 
         let inner = panel.shrink2(vec2(12.0, 10.0));
@@ -3312,7 +3365,7 @@ impl App {
 
         let list = self.cfg.playlists[self.cfg.playlist].tracks.clone();
         let total: u32 = list.iter().filter_map(|p| self.lib.path_ix.get(p)).map(|&i| self.tracks[i].secs).sum();
-        ui.label(egui::RichText::new(format!("{} songs  ·  {}", list.len(), fmt_time(total as f32))).size(12.5).color(DIM));
+        ui.label(egui::RichText::new(format!("{} songs  ·  {}", list.len(), fmt_time(total as f32))).size(theme::ts(12.5)).color(dim()));
         ui.add_space(2.0);
 
         // the list itself
@@ -3346,8 +3399,8 @@ impl App {
                     ui.painter().line_segment([pos2(r.right(), y), pos2(r.right(), y2)], st);
                     y += 14.0;
                 }
-                ui.painter().text(r.center() - vec2(0.0, 9.0), Align2::CENTER_CENTER, "Drag albums or songs here", FontId::proportional(14.0), Color32::from_gray(200));
-                ui.painter().text(r.center() + vec2(0.0, 12.0), Align2::CENTER_CENTER, "or open a case and add it", FontId::proportional(12.0), DIM);
+                ui.painter().text(r.center() - vec2(0.0, 9.0), Align2::CENTER_CENTER, "Drag albums or songs here", theme::font(14.0), Color32::from_gray(200));
+                ui.painter().text(r.center() + vec2(0.0, 12.0), Align2::CENTER_CENTER, "or open a case and add it", theme::font(12.0), dim());
                 return;
             }
             for (i, path) in list.iter().enumerate() {
@@ -3389,8 +3442,8 @@ impl App {
                 let hov = resp.hovered() && self.lib.drag.is_none();
                 let right = if hov { r.right() - 30.0 } else { r.right() - 44.0 };
                 let col = if is_cur { accent_bright() } else if known.is_some() { Color32::from_gray(238) } else { Color32::from_gray(120) };
-                elided(pp, pos2(x, r.top() + 13.0), &title, 13.5, col, right - x);
-                elided(pp, pos2(x, r.top() + 29.0), &sub, 12.0, DIM, right - x);
+                elided(pp, pos2(x, r.top() + 13.0), &title, theme::ts(13.5), col, right - x);
+                elided(pp, pos2(x, r.top() + 29.0), &sub, theme::ts(12.0), dim(), right - x);
                 if hov {
                     let xr = Rect::from_center_size(pos2(r.right() - 14.0, r.center().y), vec2(22.0, 22.0));
                     let xresp = ui.interact(xr, ui.id().with(("rm", i)), Sense::click());
@@ -3401,7 +3454,7 @@ impl App {
                         remove = Some(i);
                     }
                 } else if secs > 0 {
-                    pp.text(pos2(r.right() - 6.0, r.center().y), Align2::RIGHT_CENTER, fmt_time(secs as f32), FontId::proportional(12.0), DIM);
+                    pp.text(pos2(r.right() - 6.0, r.center().y), Align2::RIGHT_CENTER, fmt_time(secs as f32), theme::font(12.0), dim());
                 }
                 if resp.double_clicked() {
                     play = Some(i);
@@ -3492,7 +3545,7 @@ impl App {
             return;
         }
         let Some(pp) = ctx.pointer_hover_pos() else { return };
-        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         ctx.request_repaint();
         let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("lib_drag")));
         let over = panel.map(|r| r.contains(pp)).unwrap_or(false);
@@ -3506,7 +3559,7 @@ impl App {
                 let n = self.albums[ai].tracks.len();
                 let badge = Rect::from_center_size(r.right_top() + vec2(-4.0, 4.0), vec2(30.0, 20.0));
                 p.rect_filled(badge, 10.0, accent());
-                p.text(badge.center(), Align2::CENTER_CENTER, format!("+{n}"), FontId::proportional(12.0), Color32::WHITE);
+                p.text(badge.center(), Align2::CENTER_CENTER, format!("+{n}"), theme::font(12.0), Color32::WHITE);
             }
             Drag::Track(ti) => {
                 let t = &self.tracks[ti];
@@ -3525,12 +3578,12 @@ impl App {
     }
 
     fn ghost_pill(&self, p: &egui::Painter, at: Pos2, text: &str) {
-        let g = p.layout_no_wrap(text.to_string(), FontId::proportional(13.5), Color32::WHITE);
+        let g = p.layout_no_wrap(text.to_string(), theme::font(13.5), Color32::WHITE);
         let w = (g.size().x + 30.0).min(260.0);
         let r = Rect::from_min_size(at + vec2(10.0, 6.0), vec2(w, 30.0));
         p.rect_filled(r.translate(vec2(0.0, 3.0)), 15.0, Color32::from_black_alpha(90));
         p.rect_filled(r, 15.0, accent().gamma_multiply(0.95));
-        elided(p, pos2(r.left() + 15.0, r.center().y), text, 13.5, Color32::WHITE, w - 26.0);
+        elided(p, pos2(r.left() + 15.0, r.center().y), text, theme::ts(13.5), Color32::WHITE, w - 26.0);
     }
 }
 

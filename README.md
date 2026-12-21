@@ -17,7 +17,7 @@
 
 ---
 
-Vibes plays the music files you already have. There is no account and no streaming, just your albums in a smooth coverflow. It is a native app written in Rust, with no web browser running underneath.
+Vibes plays the music files you already have. There is no account, just your albums in a smooth coverflow, and internet radio when you want something else. It is a native app written in Rust, with no web browser running underneath.
 
 ## Features
 
@@ -27,6 +27,9 @@ Vibes plays the music files you already have. There is no account and no streami
 - **CUE sheets**: an album ripped as one file with a `.cue` beside it (`Album.flac` + `Album.cue`) shows up as its separate songs, and can be split into a file per song.
 - **Multi-disc albums**: discs tagged "(Disc 1)", "(Disc 2)" or kept in `CD1`/`CD2` folders show as one album.
 - **Library explorer**: see the music folders and files, and tidy them up into one naming pattern.
+- **Visualiser**: eight styles that play with the album cover, in the player, in the tiny window or on the whole screen.
+- **Internet radio**: a radio with a dial you turn, and a band of its own for the stations you save.
+- **Four looks**: Glass, Midnight, 8-bit and Aero.
 - **Mini player**: shrink it to just the album art. The controls appear when you hover. Making the normal window small does the same, and the rest comes back as you make it bigger.
 - **Colours from the cover**: the background and buttons follow the album you are looking at.
 - **Equalizer you can see**: drag 12 points over a live view of the music, and save a curve for a song or a whole album.
@@ -57,15 +60,49 @@ Vibes starts with your Windows Music folder. To add others, open the gear menu a
 
 - Click the centre cover to play or pause that album. Click a side cover to jump to it.
 - Browse with the mouse wheel, by dragging, or with the arrow keys.
-- **List** shows or hides the songs, and the square button switches to one big cover.
+- The list button at the top shows or hides the songs. The one next to it picks what is shown above them: cover flow, one big cover, the mosaic or the visualiser. In a wider window each has a button of its own.
 
 | Key | Action |
 |---|---|
 | Space | Play / pause |
-| Left / Right | Browse albums |
+| Left / Right | Browse albums, change the visualiser's style, or tune the radio |
 | Enter | Play the selected album |
 | Up / Down | Volume |
+| L | Library |
+| M | Mosaic |
+| V | Visualiser |
+| F11 | Visualiser on the whole screen |
+| R | Internet radio |
+| F | Save the radio station, or take it off My FM |
 | Esc | Clear the search, or close the equalizer or options |
+
+### Visualiser
+
+Press **V**, or pick it from the button next to the list button. The styles are Record, Skyline, Ripples, Tiles, Tunnel, Wave, Lights and Stars. Scroll over it, click near its left or right edge, or use the arrow keys to change the style. Double-click it (or press **F11**) to fill the screen; Esc goes back.
+
+It works in the tiny window too: use the button at the top left of the cover, or right-click it.
+
+### Internet radio
+
+Click the radio button at the top, or press **R**. Your music pauses, and the player turns into a radio.
+
+- Drag the dial, turn the knob or scroll to go through the stations. Let go and it settles on the nearest one and tunes in.
+- **All stations** has the most popular stations, and you can search by name or pick a country and a kind of music. The star saves a station and gives it a frequency of its own.
+- **My FM** has only the stations you saved, each at its frequency between 87.5 and 108 MHz. Click a frequency in the list to move a station.
+- The static between stations can be turned off in **Options > Look**.
+
+The list comes from [radio-browser.info](https://www.radio-browser.info), a free community directory. Vibes connects to it, and to the stations you tune in to, only when you open the radio. The equaliser, the visualiser and the tiny window work with the radio as well.
+
+### Looks
+
+**Options > Look**, or **Look** in the gear menu:
+
+- **Glass**: see-through panels over the colours of the cover.
+- **Midnight**: plain and black.
+- **8-bit**: square corners, pixel letters and icons, and covers in big pixels (which you can turn off).
+- **Aero**: glossy buttons, blue sky and green hills.
+
+The buttons can take their colour from the cover, from the look, or be one you pick.
 
 ### Library and playlists
 
@@ -95,7 +132,7 @@ The pill in the bottom-right corner of the shelves zooms the library in and out 
 
 #### Marking songs on the back
 
-In Case art > Songs, scroll over the picture to zoom in on small print and right-drag to move around it. **Full window** (or F11) makes the editor fill the app for a bigger picture. For titles printed at a slant or round a circle, draw the box, then drag one of its corners to turn it (hold Shift for steps of 15°). Drag a side handle to resize it, or the inside to move it; **Straighten** undoes the turn. On the opened case those songs are clicked along their turned boxes.
+In Case art > Songs, scroll over the picture to zoom in on small print and right-drag to move around it. **Full window** (or F11) makes the editor fill the app for a bigger picture. For titles printed at a slant or round a circle, draw the box, then drag one of its corners to turn it (hold Shift for steps of 15°). For titles printed round a circle, drag the round handle above the box up or down to curve it; **Flatten** straightens it out again. Drag a side handle to resize a box, or the inside to move it; **Straighten** undoes the turn. **Delete** takes the chosen song's box away, and **Ctrl + Z** takes back the last change. On the opened case those songs are clicked along their turned boxes.
 
 #### Dust and shrink-wrap
 
@@ -113,7 +150,7 @@ Albums you haven't listened to gather dust: a little after a week, more after th
 
 Each album can come on a **CD**, a **Cassette** or **Vinyl**. Pick one from **Comes on** when you right-click a case or in **Case art**. Every format is shown at its real size next to the others.
 
-- **On the shelves:** each format gets its own labelled shelves: CDs first, then cassettes, then records. Records stand in bins, one per letter. Shift + scroll over a bin to flip through it; the plain wheel scrolls the shelves. In Spines, records stand spine-out like on a record shelf, and the last cassette in a run leans on the one next to it. Stacks makes a separate pile for each format.
+- **On the shelves:** each format gets its own labelled shelves: CDs first, then cassettes, then records. Records stand in bins, one per letter. Scroll over a bin of several records to flip through them; over a single record the wheel scrolls the shelves. In Spines, records stand spine-out like on a record shelf, and the last cassette in a run leans on the one next to it. Stacks makes a separate pile for each format.
 - **Wear:** the more you play an album, the more it shows. Drag a CD sideways to turn it over and see scratches on its shiny side. Records get scuffs, dust and spindle marks on each side they're played on. A cassette's label yellows, smudges and starts to peel.
 - **Play counts:** the plain song list on the back shows how many times each song was played. **Song list** / **Back picture** on the back switches between that list and the printed picture. A song counts once half of it (or 4 minutes) has been heard.
 - **Old albums** from before 1983, when CDs came out, start as vinyl. **Comes on** still changes it.
@@ -130,7 +167,7 @@ Each album can come on a **CD**, a **Cassette** or **Vinyl**. Pick one from **Co
 
 #### Tempo, key and form
 
-Right-click a case or a song and choose **Find tempo, key and form**. The song that is playing is checked on its own. When the song list is wide enough, it shows the result as "120 BPM · Am". Hover over it for the form, for example A B A C A. These are estimates from listening to the audio. They are often right for steady pop and rock and can be off for free-tempo or changing music. Results are kept in `analysis.json` in the data folder.
+Vibes goes through your library by itself, listening to one song after another in the background, with the song that is playing first. To have an album done sooner, right-click a case or a song and choose **Find tempo, key and form**. To turn it off, untick **Find the tempo and key of every song** in Settings; then only the playing song is checked. When the song list is wide enough, it shows the result as "120 BPM · Am", and so do the song list and the made-up backs on a case in the library. Hover over it for the form, for example A B A C A. These are estimates from listening to the audio. They are often right for steady pop and rock and can be off for free-tempo or changing music. Each song is done once: results are kept in `analysis.json` in the data folder, and songs are known by their title, size and length, so they still count when the music or the data folder moves, or on another computer.
 
 #### Files without tags
 
@@ -177,7 +214,7 @@ Everything Vibes keeps (settings, EQ curves, playlists, case art, booklets, play
 - **macOS:** `~/Library/Application Support/Vibes`.
 - **Portable:** the `Vibes-data` folder next to the exe.
 
-You can keep it anywhere else, such as a server, a synced folder or a USB stick: **Options > Data > Move or use a folder...**. Pick a place and a `VibesData` folder is made there with everything copied into it (the old folder stays as a spare copy); pick a folder that already has Vibes data and Vibes uses that instead. Vibes restarts to switch. A newer Vibes on the same computer finds the folder by itself. On another computer, point Vibes at the same `VibesData` folder once and it carries on with the same cases, plays and wear; the music has to be reachable by the same path there (the same drive letter, or `\\server\Music`). Don't run two copies on the same folder at once: the last one to close wins. With a fresh copy that has no music yet, choose it once (**Use data from an earlier Vibes...** in the empty library does the same). The uninstaller never touches a folder you chose.
+You can keep it anywhere else, such as a server, a synced folder or a USB stick: **Options > Data > Change folder...**. Pick a place and a `VibesData` folder is made there with everything copied into it (the old folder stays as a spare copy); pick a folder that already has Vibes data and Vibes uses that instead. Vibes restarts to switch. A newer Vibes on the same computer finds the folder by itself. On another computer, point Vibes at the same `VibesData` folder once and it carries on with the same cases, plays and wear; the music has to be reachable by the same path there (the same drive letter, or `\\server\Music`). Don't run two copies on the same folder at once: the last one to close wins. With a fresh copy that has no music yet, choose it once (**Use data from an earlier Vibes...** in the empty library does the same). The uninstaller never touches a folder you chose.
 
 **Options > Data** also makes backups. **Export** saves either the settings and case art, or everything with the songs, into one `.zip`. **Import** reads such a file and asks where to put the songs before changing anything. Paths in playlists and EQ settings are updated to the new place, and this computer's window sizes are kept.
 

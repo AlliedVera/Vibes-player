@@ -25,7 +25,14 @@ pub struct Spot {
     /// round a circle; `rect` is the box before turning
     #[serde(default)]
     pub angle: f32,
+    /// bent into an arc, for titles printed round a circle: how far the middle of the box rises
+    /// above its ends, as a share of its width (below them when less than nothing)
+    #[serde(default)]
+    pub bend: f32,
 }
+
+/// The most a box can bend: into half a circle.
+pub const BEND_MAX: f32 = 0.5;
 
 impl Spot {
     /// The box's corners on a picture shown at `pic`.
@@ -45,19 +52,93 @@ impl Spot {
         std::array::from_fn(|i| q[i] + rot * (signs[i] * pad))
     }
 
+    /// The middle of the box, its turn, and its width and height on a picture shown at `pic`.
+    fn frame(&self, pic: egui::Rect) -> (egui::Pos2, egui::emath::Rot2, f32, f32) {
+        let [x, y, w, h] = self.rect;
+        let c = pic.min + egui::vec2((x + w / 2.0) * pic.width(), (y + h / 2.0) * pic.height());
+        (c, egui::emath::Rot2::from_angle(self.angle.to_radians()), w * pic.width(), h * pic.height())
+    }
+
+    /// The arc the middle of a bent box follows, in the box's own frame (x along it, y down):
+    /// its radius, the y of its circle's centre and how far round it goes either way (radians).
+    /// None for a straight box. Worked out for a box bending upwards; one bending down is its mirror.
+    fn arc(&self, width: f32) -> Option<(f32, f32, f32)> {
+        let rise = self.bend.abs().min(BEND_MAX) * width;
+        if rise < 0.5 {
+            return None;
+        }
+        let half = width / 2.0;
+        let r = (half * half + rise * rise) / (2.0 * rise);
+        Some((r, r - rise, half.atan2(r - rise)))
+    }
+
+    /// The top and bottom edges of the box, each from its start to its end, `pad` further out
+    /// all round. Two points each for a straight box, more along a bent one.
+    pub fn edges(&self, pic: egui::Rect, pad: egui::Vec2) -> (Vec<egui::Pos2>, Vec<egui::Pos2>) {
+        let (c, rot, w, h) = self.frame(pic);
+        let to_screen = |v: egui::Vec2| c + rot * v;
+        let Some((r, cy, sweep)) = self.arc(w) else {
+            let (a, b) = (w / 2.0 + pad.x, h / 2.0 + pad.y);
+            return (vec![to_screen(egui::vec2(-a, -b)), to_screen(egui::vec2(a, -b))], vec![to_screen(egui::vec2(-a, b)), to_screen(egui::vec2(a, b))]);
+        };
+        let down = self.bend < 0.0;
+        let sweep = sweep + pad.x / r;
+        let n = ((sweep.to_degrees() / 4.0).ceil() as usize).clamp(6, 60);
+        let along = |radius: f32| -> Vec<egui::Pos2> {
+            let radius = radius.max(0.0);
+            (0..=n)
+                .map(|k| {
+                    let phi = -sweep + 2.0 * sweep * k as f32 / n as f32;
+                    let mut v = egui::vec2(radius * phi.sin(), cy - radius * phi.cos());
+                    if down {
+                        v.y = -v.y;
+                    }
+                    to_screen(v)
+                })
+                .collect()
+        };
+        let (outer, inner) = (along(r + h / 2.0 + pad.y), along(r - h / 2.0 - pad.y));
+        if down { (inner, outer) } else { (outer, inner) }
+    }
+
+    /// The box's outline, all the way round.
+    pub fn outline(&self, pic: egui::Rect, pad: egui::Vec2) -> Vec<egui::Pos2> {
+        let (top, bottom) = self.edges(pic, pad);
+        top.into_iter().chain(bottom.into_iter().rev()).collect()
+    }
+
+    /// The four corners of the box as drawn (bent or not): top left, top right, bottom right,
+    /// bottom left.
+    pub fn corners(&self, pic: egui::Rect) -> [egui::Pos2; 4] {
+        let (top, bottom) = self.edges(pic, egui::Vec2::ZERO);
+        [top[0], top[top.len() - 1], bottom[bottom.len() - 1], bottom[0]]
+    }
+
+    /// The middle of each side as drawn: top, right, bottom, left.
+    pub fn side_middles(&self, pic: egui::Rect) -> [egui::Pos2; 4] {
+        let (top, bottom) = self.edges(pic, egui::Vec2::ZERO);
+        let mid = |e: &[egui::Pos2]| if e.len() % 2 == 1 { e[e.len() / 2] } else { e[0] + (e[e.len() - 1] - e[0]) / 2.0 };
+        let q = self.corners(pic);
+        [mid(&top), q[1] + (q[2] - q[1]) / 2.0, mid(&bottom), q[0] + (q[3] - q[0]) / 2.0]
+    }
+
     /// Whether `p` is in the box, with `pad` of room round it.
     pub fn contains(&self, pic: egui::Rect, p: egui::Pos2, pad: egui::Vec2) -> bool {
-        let q = self.quad(pic);
-        let c = egui::pos2((q[0].x + q[2].x) / 2.0, (q[0].y + q[2].y) / 2.0);
-        let local = egui::emath::Rot2::from_angle(-self.angle.to_radians()) * (p - c);
-        let [_, _, w, h] = self.rect;
-        local.x.abs() <= w * pic.width() / 2.0 + pad.x && local.y.abs() <= h * pic.height() / 2.0 + pad.y
+        let (c, rot, w, h) = self.frame(pic);
+        let mut local = rot.inverse() * (p - c);
+        let Some((r, cy, sweep)) = self.arc(w) else {
+            return local.x.abs() <= w / 2.0 + pad.x && local.y.abs() <= h / 2.0 + pad.y;
+        };
+        if self.bend < 0.0 {
+            local.y = -local.y;
+        }
+        let d = local - egui::vec2(0.0, cy);
+        (d.length() - r).abs() <= h / 2.0 + pad.y && d.x.atan2(-d.y).abs() <= sweep + pad.x / r
     }
 
     /// The upright rectangle round the turned box.
     pub fn bounds(&self, pic: egui::Rect) -> egui::Rect {
-        let q = self.quad(pic);
-        egui::Rect::from_points(&q)
+        egui::Rect::from_points(&self.outline(pic, egui::Vec2::ZERO))
     }
 }
 #[cfg(target_os = "macos")]
@@ -223,7 +304,7 @@ pub fn match_titles(titles: &[String], lines: &[Line]) -> Vec<Spot> {
         }
         used_t[ti] = true;
         used_l[li] = true;
-        out.push(Spot { title: titles[ti].clone(), rect: lines[li].rect, manual: false, angle: 0.0 });
+        out.push(Spot { title: titles[ti].clone(), rect: lines[li].rect, manual: false, angle: 0.0, bend: 0.0 });
     }
     out
 }

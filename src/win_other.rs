@@ -5,6 +5,8 @@ use raw_window_handle::HasWindowHandle;
 
 pub fn mark_running() {}
 
+pub fn step_back() {}
+
 pub fn attach(_window: &impl HasWindowHandle) {}
 
 pub fn set_mini(_on: bool) {}
@@ -13,3 +15,5 @@ pub fn set_mini(_on: bool) {}
 pub fn work_area() -> Option<[i32; 4]> {
     None
 }
+
+pub fn round_mini(_on: bool) {}

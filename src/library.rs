@@ -465,6 +465,8 @@ pub struct CoverRequest  {
 pub struct CoverReply {
     pub key: String,
     pub image: Option<egui::ColorImage>,
+    /// passed over because the view had moved on: nothing is known about its cover
+    pub skipped: bool,
 }
 
 /// Background worker that decodes covers. Stale requests (far from `center`) are skipped.
@@ -481,7 +483,7 @@ pub fn spawn_cover_worker(
                 let c = center.load(Ordering::Relaxed);
                 if c != usize::MAX && req.album.abs_diff(c) > 12 {
                     // user scrolled away; tell UI so it can re-request later
-                    let _ = rep_tx.send(CoverReply { key: req.key, image: None });
+                    let _ = rep_tx.send(CoverReply { key: req.key, image: None, skipped: true });
                     ctx.request_repaint();
                     continue;
                 }
@@ -498,7 +500,7 @@ pub fn spawn_cover_worker(
                         }
                     }
                 }
-                let _ = rep_tx.send(CoverReply { key: req.key, image });
+                let _ = rep_tx.send(CoverReply { key: req.key, image, skipped: false });
                 ctx.request_repaint();
             }
         })

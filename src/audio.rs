@@ -172,18 +172,56 @@ pub struct Audio {
     /// set by the output stream when it fails (a device went away)
     broken: Arc<AtomicBool>,
     player: Option<Player>,
+    /// the internet radio, on instead of a song
+    radio: Option<Player>,
     pub volume: f32,
     pub eq: std::sync::Arc<crate::eq::EqShared>,
 }
 
 impl Audio {
     pub fn new(volume: f32) -> Self {
-        Self { sink: None, device: None, broken: Arc::new(AtomicBool::new(false)), player: None, volume, eq: crate::eq::EqShared::new() }
+        Self { sink: None, device: None, broken: Arc::new(AtomicBool::new(false)), player: None, radio: None, volume, eq: crate::eq::EqShared::new() }
     }
 
     pub fn play_file(&mut self, path: &Path) -> Result<(), String> {
         // stop the old track first so its file handle is released
         self.stop();
+        self.stop_radio();
+        self.ready_sink()?;
+        let dec = open(path)?;
+        let p = Player::connect_new(self.sink.as_ref().unwrap().mixer());
+        p.set_volume(self.volume);
+        p.append(crate::eq::EqSource::new(dec, self.eq.clone()));
+        self.player = Some(p);
+        Ok(())
+    }
+
+    /// Plays the radio's sound; a paused song stays where it is.
+    pub fn play_radio(&mut self, sound: impl Source<Item = f32> + Send + 'static) -> Result<(), String> {
+        self.stop_radio();
+        // the paused song hangs on the open output, so that is only replaced when it is dead
+        if self.player.is_none() || self.broken.load(Ordering::Relaxed) {
+            self.stop();
+            self.ready_sink()?;
+        }
+        let p = Player::connect_new(self.sink.as_ref().ok_or("no speakers")?.mixer());
+        p.set_volume(self.volume);
+        p.append(crate::eq::EqSource::new(sound, self.eq.clone()));
+        self.radio = Some(p);
+        Ok(())
+    }
+
+    pub fn stop_radio(&mut self) {
+        if let Some(p) = self.radio.take() {
+            p.stop();
+        }
+    }
+
+    pub fn radio_on(&self) -> bool {
+        self.radio.is_some()
+    }
+
+    fn ready_sink(&mut self) -> Result<(), String> {
         // a new default output (headphones plugged in) or a dead stream: start over on the current one
         let now = default_device_name();
         if self.broken.swap(false, Ordering::Relaxed) || now != self.device {
@@ -195,11 +233,6 @@ impl Audio {
             self.sink = Some(s);
             self.device = now;
         }
-        let dec = open(path)?;
-        let p = Player::connect_new(self.sink.as_ref().unwrap().mixer());
-        p.set_volume(self.volume);
-        p.append(crate::eq::EqSource::new(dec, self.eq.clone()));
-        self.player = Some(p);
         Ok(())
     }
 
@@ -239,7 +272,7 @@ impl Audio {
 
     pub fn set_volume(&mut self, v: f32) {
         self.volume = v;
-        if let Some(p) = &self.player {
+        for p in [&self.player, &self.radio].into_iter().flatten() {
             p.set_volume(v);
         }
     }

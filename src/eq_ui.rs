@@ -52,7 +52,8 @@ impl App {
     }
 
     pub(super) fn eq_panel(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        let target = self.queue.get(self.qi).filter(|_| self.audio.has_track()).cloned();
+        // the radio has the default curve
+        let target = self.queue.get(self.qi).filter(|_| self.audio.has_track() && !self.cfg.radio.on).cloned();
         let (saved, src) = match &target {
             Some(t) => profile_for(&self.cfg, t),
             None => (self.cfg.eq2_default, "default"),
@@ -90,16 +91,17 @@ impl App {
         if self.eq != saved {
             right = ui
                 .painter()
-                .text(pos2(right - 2.0, r.center().y), Align2::RIGHT_CENTER, "Not saved", FontId::proportional(12.5), accent_bright())
+                .text(pos2(right - 2.0, r.center().y), Align2::RIGHT_CENTER, "Not saved", theme::font(12.5), accent_bright())
                 .left();
         }
         let which = match (&target, src) {
+            (None, _) if self.cfg.radio.on => "Radio, default curve".to_string(),
             (None, _) => "Nothing playing, default curve".to_string(),
             (Some(t), "song") => format!("Song profile: {}", t.title),
             (Some(t), "album") => format!("Album profile: {}", t.album),
             (Some(t), _) => format!("Default curve: {}", t.title),
         };
-        elided(ui.painter(), pos2(r.left() + 2.0, r.center().y), &which, 12.5, DIM, right - r.left() - 12.0);
+        elided(ui.painter(), pos2(r.left() + 2.0, r.center().y), &which, theme::ts(12.5), dim(), right - r.left() - 12.0);
 
         let h = (ui.available_height() - 28.0 - ui.spacing().item_spacing.y).max(60.0);
         self.eq_graph(ui, ctx, h);
@@ -111,13 +113,15 @@ impl App {
         ui.horizontal(|ui| {
             ui.add_enabled_ui(target.is_some(), |ui| {
                 let hint = "Play a song first";
-                if glass_button(ui, "Save for song", false).on_disabled_hover_text(hint).clicked() {
+                // the pixel letters are wider
+                let (song, album) = if theme::pixel() { ("Song", "Album") } else { ("Save for song", "Save for album") };
+                if glass_button(ui, song, false).on_hover_text("Save the curve for this song").on_disabled_hover_text(hint).clicked() {
                     if let Some(t) = &target {
                         self.cfg.eq2_tracks.insert(track_key(t), self.eq);
                     }
                 }
                 let tip = if has_song { "This song keeps its own profile, which wins over the album's" } else { "Use this curve for every song on the album" };
-                if glass_button(ui, "Save for album", false).on_hover_text(tip).on_disabled_hover_text(hint).clicked() {
+                if glass_button(ui, album, false).on_hover_text(tip).on_disabled_hover_text(hint).clicked() {
                     if let Some(t) = &target {
                         self.cfg.eq2_albums.insert(album_key(t), self.eq);
                     }
@@ -212,16 +216,14 @@ impl App {
             }
         }
         let active = self.eq_drag.as_ref().map(|d| d.band).or(hover);
-        if self.eq_drag.is_some() {
-            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-        } else if hover.is_some() {
-            ctx.set_cursor_icon(egui::CursorIcon::Grab);
+        if self.eq_drag.is_some() || hover.is_some() {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
         // --- grid
         let p = ui.painter_at(rect);
         p.rect_filled(rect, 12.0, Color32::from_black_alpha(70));
-        let small = FontId::proportional(11.0);
+        let small = theme::font(11.0);
         for g in [-12.0f32, -6.0, 0.0, 6.0, 12.0] {
             let y = y_of(g);
             let a = if g == 0.0 { 60 } else { 20 };
@@ -235,14 +237,14 @@ impl App {
         {
             let x = x_of(f);
             p.line_segment([pos2(x, rect.top() + 1.0), pos2(x, plot.bottom())], Stroke::new(1.0, Color32::from_white_alpha(14)));
-            p.text(pos2(x, rect.bottom() - 9.0), Align2::CENTER_CENTER, label, small.clone(), DIM);
+            p.text(pos2(x, rect.bottom() - 9.0), Align2::CENTER_CENTER, label, small.clone(), dim());
         }
 
         // --- the real response of the filters, over what is playing right now
         let on = self.cfg.eq_on;
         let col = if on { accent_bright() } else { Color32::from_gray(130) };
         let d = eq::design(&self.eq, 48000.0);
-        let playing = self.audio.has_track() && !self.audio.is_paused();
+        let playing = self.sounding();
         let dt = ctx.input(|i| i.stable_dt).min(0.1);
         if self.spectrum.update(&self.audio.eq, playing, dt) {
             ctx.request_repaint_after(Duration::from_millis(25));
@@ -305,14 +307,14 @@ impl App {
         if let Some(i) = active {
             let c = pos2(x_of(self.eq.f[i]), y_of(self.eq.g[i]));
             let text = format!("{}  {:+.1} dB", freq_text(self.eq.f[i]), self.eq.g[i]);
-            let g = p.layout_no_wrap(text, FontId::proportional(12.5), Color32::WHITE);
+            let g = p.layout_no_wrap(text, theme::font(12.5), Color32::WHITE);
             let size = g.size() + vec2(14.0, 6.0);
             let x = (c.x - size.x / 2.0).max(rect.left() + 3.0).min(rect.right() - size.x - 3.0);
             // above the point, or below it when there is no room
             let y = if c.y - 16.0 - size.y > rect.top() { c.y - 16.0 - size.y } else { c.y + 16.0 };
             let b = Rect::from_min_size(pos2(x, y), size);
-            p.rect_filled(b, 9.0, Color32::from_rgba_unmultiplied(20, 20, 28, 235));
-            p.rect_stroke(b, 9.0, Stroke::new(1.0, Color32::from_white_alpha(50)), egui::StrokeKind::Inside);
+            p.rect_filled(b, 9.0, theme::dialog());
+            p.rect_stroke(b, 9.0, theme::edge(), egui::StrokeKind::Inside);
             p.galley(b.min + vec2(7.0, 3.0), g, Color32::WHITE);
         }
     }

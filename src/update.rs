@@ -292,8 +292,8 @@ impl App {
     /// Settings > About: the version and updates.
     pub(super) fn update_section(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Current version").color(DIM));
-            ui.label(egui::RichText::new(VERSION).size(15.0).strong().color(Color32::from_gray(235)));
+            ui.label(egui::RichText::new("Current version").color(dim()));
+            ui.label(egui::RichText::new(VERSION).size(theme::ts(15.0)).strong().color(Color32::from_gray(235)));
         });
         ui.add_space(4.0);
         let k = kind();
@@ -303,14 +303,14 @@ impl App {
             }
             match self.updater.state.clone() {
                 State::Idle => {
-                    ui.label(egui::RichText::new("Not checked yet").color(DIM));
+                    ui.label(egui::RichText::new("Not checked yet").color(dim()));
                 }
                 State::Checking => {
                     ui.spinner();
-                    ui.label(egui::RichText::new("Checking...").color(DIM));
+                    ui.label(egui::RichText::new("Checking...").color(dim()));
                 }
                 State::UpToDate => {
-                    ui.label(egui::RichText::new("This is the newest version.").color(DIM));
+                    ui.label(egui::RichText::new("This is the newest version.").color(dim()));
                 }
                 State::Available(r) => {
                     let label = if k == Kind::Other { format!("Vibes {} is out: open the page", r.version) } else { format!("Update to {} and restart", r.version) };
@@ -320,7 +320,7 @@ impl App {
                 }
                 State::Downloading(v) => {
                     ui.spinner();
-                    ui.label(egui::RichText::new(format!("Getting {v}...")).color(DIM));
+                    ui.label(egui::RichText::new(format!("Getting {v}...")).color(dim()));
                 }
                 State::Failed(e) => {
                     ui.label(egui::RichText::new(e).color(Color32::from_rgb(235, 170, 140)));
@@ -333,7 +333,7 @@ impl App {
             Kind::Portable => "Portable copy: the update replaces this exe and keeps its data folder.",
             Kind::Other => "This copy can't update itself (built from source, or not Windows); updates open the release page.",
         };
-        ui.label(egui::RichText::new(how).small().color(DIM));
+        ui.label(egui::RichText::new(how).small().color(dim()));
     }
 }
 

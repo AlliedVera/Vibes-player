@@ -32,6 +32,14 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn CreateMutexW(attrs: *const c_void, owner: i32, name: *const u16) -> isize;
+    fn GetCurrentThread() -> isize;
+    fn SetThreadPriority(thread: isize, priority: i32) -> i32;
+}
+
+/// Lets everything else on the computer go before this thread.
+pub fn step_back() {
+    // SAFETY: the current thread's handle is always good; -2 is THREAD_PRIORITY_LOWEST
+    unsafe { SetThreadPriority(GetCurrentThread(), -2) };
 }
 
 #[repr(C)]
@@ -126,6 +134,21 @@ pub fn set_mini(on: bool) {
     for (attr, v) in [(DWMWA_BORDER_COLOR, border), (DWMWA_WINDOW_CORNER_PREFERENCE, corners)] {
         // SAFETY: both attributes take a 4-byte value; older Windows just returns an error
         unsafe { DwmSetWindowAttribute(hwnd, attr, (&raw const v).cast(), 4) };
+    }
+}
+
+/// Has Windows round the tiny window's corners, for when what is in it has no rounded corners itself.
+pub fn round_mini(on: bool) {
+    static NOW: AtomicBool = AtomicBool::new(false);
+    let hwnd = HWND.load(Ordering::Relaxed);
+    if hwnd == 0 || !MINI.load(Ordering::Relaxed) {
+        NOW.store(false, Ordering::Relaxed);
+        return;
+    }
+    if NOW.swap(on, Ordering::Relaxed) != on {
+        let v: u32 = if on { 2 } else { 1 };
+        // SAFETY: as above
+        unsafe { DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, (&raw const v).cast(), 4) };
     }
 }
 

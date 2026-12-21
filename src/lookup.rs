@@ -589,26 +589,21 @@ impl App {
         let ours: Vec<String> = self.albums[ai].tracks.iter().map(|&t| self.tracks[t].title.clone()).collect();
         let (mut close, mut search, mut pick, mut apply) = (false, false, None, false);
         let busy = self.lookup.saving.is_some();
-        let frame = egui::Frame::new()
-            .fill(Color32::from_rgba_unmultiplied(24, 24, 33, 248))
-            .stroke(Stroke::new(1.0, Color32::from_white_alpha(EDGE)))
-            .corner_radius(egui::CornerRadius::same(18))
-            .inner_margin(egui::Margin::same(18))
-            .shadow(egui::epaint::Shadow { offset: [0, 12], blur: 40, spread: 0, color: Color32::from_black_alpha(150) });
+        let frame = theme::dialog_frame(18);
         let width = (ctx.content_rect().width() - 60.0).clamp(360.0, 760.0);
         let height = (ctx.content_rect().height() - 120.0).clamp(240.0, 520.0);
         let thumbs = &self.lookup.thumbs;
         let modal = egui::Modal::new(egui::Id::new("album_lookup")).frame(frame).backdrop_color(Color32::from_black_alpha(120)).show(ctx, |ui| {
             ui.set_width(width);
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Find album details").size(18.0).strong().color(Color32::WHITE));
+                ui.label(egui::RichText::new("Find album details").size(theme::ts(18.0)).strong().color(Color32::WHITE));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if icon_button(ui, Icon::Close, false, false).on_hover_text("Close (Esc)").clicked() {
                         close = true;
                     }
                 });
             });
-            ui.label(egui::RichText::new("Searches MusicBrainz, the free music database. Pick the album this is.").color(DIM));
+            ui.label(egui::RichText::new("Searches MusicBrainz, the free music database. Pick the album this is.").color(dim()));
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label("Album");
@@ -623,7 +618,7 @@ impl App {
             if d.searching {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(egui::RichText::new("Searching...").color(DIM));
+                    ui.label(egui::RichText::new("Searching...").color(dim()));
                 });
             }
             if !d.msg.is_empty() {
@@ -659,11 +654,11 @@ impl App {
                             }
                             let x = pic.right() + 10.0;
                             let w = r.right() - x - 6.0;
-                            elided(p, pos2(x, r.top() + 15.0), &f.title, 14.0, Color32::WHITE, w);
+                            elided(p, pos2(x, r.top() + 15.0), &f.title, theme::ts(14.0), Color32::WHITE, w);
                             let year = if f.year > 0 { format!("  ·  {}", f.year) } else { String::new() };
                             let country = if f.country.is_empty() { String::new() } else { format!("  ·  {}", f.country) };
-                            elided(p, pos2(x, r.top() + 32.0), &format!("{}{year}{country}", f.artist), 12.0, Color32::from_gray(200), w);
-                            elided(p, pos2(x, r.top() + 47.0), &format!("{}  ·  {} songs", f.formats, f.tracks), 11.5, DIM, w);
+                            elided(p, pos2(x, r.top() + 32.0), &format!("{}{year}{country}", f.artist), theme::ts(12.0), Color32::from_gray(200), w);
+                            elided(p, pos2(x, r.top() + 47.0), &format!("{}  ·  {} songs", f.formats, f.tracks), theme::ts(11.5), dim(), w);
                             if resp.clicked() {
                                 pick = Some(f.id.clone());
                             }
@@ -676,7 +671,7 @@ impl App {
                     ui.set_width(col_w - 12.0);
                     let Some(rel) = d.release.clone() else {
                         let t = if d.loading { "Getting its songs..." } else { "Pick an album on the left to see what would change." };
-                        ui.label(egui::RichText::new(t).color(DIM));
+                        ui.label(egui::RichText::new(t).color(dim()));
                         return;
                     };
                     ui.horizontal(|ui| {
@@ -684,9 +679,9 @@ impl App {
                             ui.add(egui::Image::new((t.id(), vec2(84.0, 84.0))).corner_radius(6));
                         }
                         ui.vertical(|ui| {
-                            ui.label(egui::RichText::new(&rel.found.title).size(15.0).strong().color(Color32::WHITE));
+                            ui.label(egui::RichText::new(&rel.found.title).size(theme::ts(15.0)).strong().color(Color32::WHITE));
                             ui.label(egui::RichText::new(&rel.found.artist).color(Color32::from_gray(210)));
-                            ui.label(egui::RichText::new(format!("{}  ·  {}", rel.found.formats, if rel.found.year > 0 { rel.found.year.to_string() } else { "no year".into() })).color(DIM));
+                            ui.label(egui::RichText::new(format!("{}  ·  {}", rel.found.formats, if rel.found.year > 0 { rel.found.year.to_string() } else { "no year".into() })).color(dim()));
                         });
                     });
                     ui.add_space(4.0);
@@ -709,12 +704,12 @@ impl App {
                                 let new = m.map(|j| rel.songs[j].title.as_str()).unwrap_or("(not matched, kept)");
                                 let same = m.is_some_and(|j| rel.songs[j].title == ours[k]);
                                 let line = if same { format!("{}. {}", k + 1, ours[k]) } else { format!("{}. {}  ->  {new}", k + 1, ours[k]) };
-                                ui.label(egui::RichText::new(line).size(12.5).color(if same { DIM } else { Color32::from_gray(225) }));
+                                ui.label(egui::RichText::new(line).size(theme::ts(12.5)).color(if same { dim() } else { Color32::from_gray(225) }));
                             }
                         });
                     }
                     ui.add_space(4.0);
-                    ui.label(egui::RichText::new("The album, artist, year and song names go into the music files. The cover and what it comes on are kept in Vibes's data folder.").size(11.5).color(DIM));
+                    ui.label(egui::RichText::new("The album, artist, year and song names go into the music files. The cover and what it comes on are kept in Vibes's data folder.").size(theme::ts(11.5)).color(dim()));
                     ui.add_space(4.0);
                     let label = if d.cover_wait { "Getting the cover..." } else if busy { "Saving..." } else { "Use these details" };
                     if ui.add_enabled(!busy && !d.cover_wait, egui::Button::new(label)).clicked() {

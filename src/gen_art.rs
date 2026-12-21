@@ -17,8 +17,8 @@ pub struct BackInfo {
     pub name: String,
     pub artist: String,
     pub year: u32,
-    /// number, title, seconds
-    pub songs: Vec<(u32, String, f32)>,
+    /// number, title, seconds, and the tempo and key once they are known
+    pub songs: Vec<(u32, String, f32, Option<(String, String)>)>,
     pub tint: Color32,
     pub cover: TextureId,
     /// for the made-up barcode
@@ -116,8 +116,14 @@ pub fn paint_back(p: &egui::Painter, r: Rect, style: u8, info: &BackInfo, fade: 
     // the songs
     let cells = song_cells(r, style, info.songs.len(), room);
     let rows = info.songs.len().div_ceil(if info.songs.len() > 14 { 2 } else { 1 }).max(1);
-    let size = cells.first().map_or(12.0, |c| (c.height() * 0.6).min(16.0 * s).max(3.0));
-    for (i, ((num, title, secs), cell)) in info.songs.iter().zip(cells.iter().copied()).enumerate() {
+    let mut size = cells.first().map_or(12.0, |c| (c.height() * 0.6).min(16.0 * s).max(3.0));
+    // narrow columns are printed a little smaller when tempo and key have to fit in too
+    let col_w = cells.first().map_or(0.0, |c| c.width());
+    let wide = col_w > size * 22.0;
+    if !wide && info.songs.iter().any(|s| s.3.is_some()) {
+        size = size.min((col_w / 20.0).max(size * 0.75));
+    }
+    for (i, ((num, title, secs, found), cell)) in info.songs.iter().zip(cells.iter().copied()).enumerate() {
         let row = i % rows;
         let x = cell.left();
         let cy = cell.center().y;
@@ -125,7 +131,18 @@ pub fn paint_back(p: &egui::Painter, r: Rect, style: u8, info: &BackInfo, fade: 
         p.text(pos2(x + nw, cy), Align2::RIGHT_CENTER, num.to_string(), FontId::proportional(size * 0.9), a(accent));
         let tr = p.text(pos2(cell.right(), cy), Align2::RIGHT_CENTER, fmt_time(*secs), FontId::proportional(size * 0.9), a(dim));
         let tx = x + nw + size * 0.7;
-        elided(p, pos2(tx, cy), title, size, a(fg), tr.left() - size - tx);
+        let mut end = tr.left();
+        // tempo and key in columns of their own, unless that leaves the title no room
+        if let Some((bpm, key)) = found.as_ref().filter(|_| col_w > size * 16.0) {
+            let key_x = cell.right() - size * 3.4;
+            let bpm_x = key_x - size * 2.3;
+            let left = bpm_x - size * if wide { 3.6 } else { 1.7 };
+            let bpm = if wide { format!("{bpm} BPM") } else { bpm.clone() };
+            p.text(pos2(key_x, cy), Align2::RIGHT_CENTER, key, FontId::proportional(size * 0.85), a(accent));
+            p.text(pos2(bpm_x, cy), Align2::RIGHT_CENTER, bpm, FontId::proportional(size * 0.85), a(dim));
+            end = left;
+        }
+        elided(p, pos2(tx, cy), title, size, a(fg), end - size - tx);
         if light && row + 1 < rows {
             p.line_segment([pos2(tx, cell.bottom()), pos2(cell.right(), cell.bottom())], Stroke::new(0.6, a(Color32::from_black_alpha(28))));
         }

@@ -150,12 +150,20 @@ impl App {
     pub(super) fn stats_page(&mut self, ui: &mut Ui) {
         let heading = |ui: &mut Ui, s: &str| {
             ui.add_space(6.0);
-            ui.label(egui::RichText::new(s).size(15.0).strong().color(Color32::WHITE));
+            ui.label(egui::RichText::new(s).size(theme::ts(15.0)).strong().color(Color32::WHITE));
             ui.add_space(2.0);
         };
+        // a long value goes on in a second line, so the page never gets wider than the window
+        let wide = ui.available_width() - 14.0;
         let row = |ui: &mut Ui, k: &str, v: String| {
-            ui.label(egui::RichText::new(k).color(DIM));
-            ui.label(egui::RichText::new(v).color(Color32::from_gray(235)));
+            ui.scope(|ui| {
+                ui.set_max_width(wide * 0.6);
+                ui.add(egui::Label::new(egui::RichText::new(k).color(dim())).wrap());
+            });
+            ui.scope(|ui| {
+                ui.set_max_width(wide * 0.4 - 16.0);
+                ui.add(egui::Label::new(egui::RichText::new(v).color(Color32::from_gray(235))).wrap());
+            });
             ui.end_row();
         };
         let n_albums = self.albums.len();
@@ -185,8 +193,8 @@ impl App {
             });
 
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Most played").size(15.0).strong().color(Color32::WHITE));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("Most played").size(theme::ts(15.0)).strong().color(Color32::WHITE));
                 ui.add_space(10.0);
                 for n in [5u8, 10, 15] {
                     if ui.selectable_label(self.cfg.stats_top == n, format!("Top {n}")).clicked() {
@@ -194,7 +202,7 @@ impl App {
                     }
                 }
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 for (i, k) in ["Songs", "Albums", "Artists"].iter().enumerate() {
                     if ui.selectable_label(self.cfg.stats_kind == i as u8, *k).clicked() {
                         self.cfg.stats_kind = i as u8;
@@ -229,7 +237,7 @@ impl App {
             list.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
             list.truncate(top);
             if list.is_empty() {
-                ui.label(egui::RichText::new("Nothing played yet. A song counts once half of it has been heard.").color(DIM));
+                ui.label(egui::RichText::new("Nothing played yet. A song counts once half of it has been heard.").color(dim()));
             }
             let mut play = None;
             for (i, (what, who, p, at)) in list.iter().enumerate() {
@@ -239,10 +247,10 @@ impl App {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
                 let pp = ui.painter();
-                pp.text(pos2(r.left() + 18.0, r.center().y), Align2::RIGHT_CENTER, format!("{}", i + 1), FontId::proportional(12.5), DIM);
-                let pr = pp.text(pos2(r.right() - 4.0, r.center().y), Align2::RIGHT_CENTER, format!("{p}×"), FontId::proportional(12.5), DIM);
+                pp.text(pos2(r.left() + 18.0, r.center().y), Align2::RIGHT_CENTER, format!("{}", i + 1), theme::font(12.5), dim());
+                let pr = pp.text(pos2(r.right() - 4.0, r.center().y), Align2::RIGHT_CENTER, format!("{p}×"), theme::font(12.5), dim());
                 let label = if who.is_empty() { what.clone() } else { format!("{what}  ·  {who}") };
-                elided(pp, pos2(r.left() + 26.0, r.center().y), &label, 13.5, Color32::from_gray(235), pr.left() - r.left() - 36.0);
+                elided(pp, pos2(r.left() + 26.0, r.center().y), &label, theme::ts(13.5), Color32::from_gray(235), pr.left() - r.left() - 36.0);
                 if resp.clicked() {
                     play = *at;
                 }
@@ -264,7 +272,7 @@ impl App {
             let years: Vec<u32> = (0..n_albums).filter_map(|a| self.albums[a].tracks.iter().map(|&t| self.tracks[t].year).find(|&y| y > 0)).collect();
             egui::Grid::new("stats_lib").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
                 row(ui, "Albums", n_albums.to_string());
-                row(ui, "On CD / cassette / vinyl", format!("{} / {} / {}", count(CD), count(TAPE), count(VINYL)));
+                row(ui, "CD / cassette / vinyl", format!("{} / {} / {}", count(CD), count(TAPE), count(VINYL)));
                 row(ui, "Songs", self.tracks.len().to_string());
                 row(ui, "Length of it all", long_time(secs as f64));
                 row(ui, "With full case art", format!("{full}  (cover, spine and back)"));
