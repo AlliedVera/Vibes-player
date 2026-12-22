@@ -93,16 +93,29 @@ pub struct Lib {
     pub find: String,
     found_as: String,
     pub open: Option<Open>,
+    /// VIBES_TURN: a case to open, turned this far, once the shelves are laid out
+    pub dev_turn: Option<f32>,
     pub drag: Option<Drag>,
     /// on-screen rect of each visible case this frame, so a closing case flies to the right spot
     slots: HashMap<usize, Rect>,
     visible: HashSet<String>,
+    /// album key -> where it is on screen this frame, so the covers in sight load first
+    rank: HashMap<String, f32>,
     renaming: Option<String>,
     /// loaded case pictures, by album key and part
     pub art_tex: HashMap<(String, u8), TextureHandle>,
     pub art_editor: Option<crate::case_art::ArtEditor>,
     /// text recognition running on a back picture: album key and the answer to come
     pub ocr: Option<(String, std::sync::mpsc::Receiver<Result<Vec<crate::ocr::Line>, String>>)>,
+    /// backs waiting for their song names to be read, the next first
+    pub ocr_queue: Vec<String>,
+    /// backs found online: read upside down too, in case they were scanned that way
+    pub ocr_turn_ok: HashSet<String>,
+    /// a spine being checked: does it read the other way round from the rest? (None: can't tell)
+    pub spine_check: Option<(String, std::sync::mpsc::Receiver<Option<bool>>)>,
+    pub spine_queue: Vec<String>,
+    /// the spines saved before were looked over this time
+    pub spines_swept: bool,
     pub ocr_msg: Option<(String, String)>,
     /// record bins: the album at the front of each, by the bin's first album
     pub bins: HashMap<usize, usize>,
@@ -158,11 +171,11 @@ fn album_menu(ui: &mut Ui, fmt: u8, key: &str) -> Option<MenuAct> {
         act = Some(MenuAct::Analyse);
         ui.close();
     }
-    if ui.button("Find album details online...").on_hover_text("Search MusicBrainz for its name, year, song names and cover").clicked() {
+    if ui.button("Find album details online...").on_hover_text("Search Deezer and MusicBrainz for its name, year, song names, cover and back").clicked() {
         act = Some(MenuAct::Lookup);
         ui.close();
     }
-    if crate::lookup::has_undo(key) && ui.button("Undo online details").on_hover_text("Puts back the album's names, year, song names and numbers, and pictures as they were before details from MusicBrainz were used").clicked() {
+    if crate::lookup::has_undo(key) && ui.button("Undo online details").on_hover_text("Puts back the album's names, year, song names and numbers, and pictures as they were before details found online were used").clicked() {
         act = Some(MenuAct::UndoLookup);
         ui.close();
     }
@@ -442,6 +455,34 @@ fn seed_of(key: &str) -> u64 {
     key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x1000_0000_01b3))
 }
 
+/// A crease in the shrink-wrap: a smooth curve through `pts` (a start, a point it bends towards,
+/// an end), at its brightest along the middle and fading out to its sides and its two ends, so
+/// it reads as a fold in the film rather than a drawn line.
+fn soft_crease(mesh: &mut egui::Mesh, pts: [Pos2; 3], width: f32, col: Color32) {
+    const N: usize = 12;
+    let along = |t: f32| {
+        let s = 1.0 - t;
+        (pts[0].to_vec2() * s * s + pts[1].to_vec2() * 2.0 * s * t + pts[2].to_vec2() * t * t).to_pos2()
+    };
+    let base = mesh.vertices.len() as u32;
+    for k in 0..=N {
+        let t = k as f32 / N as f32;
+        let c = along(t);
+        let d = along((t + 0.01).min(1.0)) - along((t - 0.01).max(0.0));
+        let n = vec2(-d.y, d.x).normalized();
+        // thickest a little before the middle, as a fold runs out from the corner
+        let w = width * (std::f32::consts::PI * t).sin().powf(0.7) + 0.35;
+        let mid = col.gamma_multiply((std::f32::consts::PI * t).sin().powf(0.5));
+        mesh.colored_vertex(c - n * w, Color32::TRANSPARENT);
+        mesh.colored_vertex(c, mid);
+        mesh.colored_vertex(c + n * w, Color32::TRANSPARENT);
+    }
+    for k in 0..N as u32 {
+        let (a, b) = (base + k * 3, base + (k + 1) * 3);
+        mesh.indices.extend([a, a + 1, b + 1, a, b + 1, b, a + 1, a + 2, b + 2, a + 1, b + 2, b + 1]);
+    }
+}
+
 /// Dust and shrink-wrap over one side of a case, given by its corners as seen upright (top left,
 /// top right, bottom right, bottom left). `up`: a side facing up, where dust settles thickest.
 /// `glint` moves the wrap's shine as the case turns.
@@ -472,7 +513,12 @@ fn aging_quad(p: &egui::Painter, q: [Pos2; 4], dust: f32, wrap: bool, seed: u64,
         for (a, z, slant, alpha) in [(0.06, 0.32, 0.25, 62u8), (0.4, 0.46, 0.25, 50), (0.66, 0.8, 0.32, 26)] {
             let g = glint * 1.4;
             let (c0, c1) = (Color32::from_white_alpha(alpha), Color32::from_white_alpha(alpha / 3));
-            quad(&mut mesh, [at(cl(a + g), 0.0), at(cl(z + g), 0.0), at(cl(z + g - slant), 1.0), at(cl(a + g - slant), 1.0)], [c0, c0, c1, c1]);
+            // soft at both sides: the shine fades in and out rather than starting at a line
+            let f = (z - a) * 0.35;
+            let (t0, t1) = (Color32::TRANSPARENT, Color32::TRANSPARENT);
+            quad(&mut mesh, [at(cl(a + g), 0.0), at(cl(a + f + g), 0.0), at(cl(a + f + g - slant), 1.0), at(cl(a + g - slant), 1.0)], [t0, c0, c1, t1]);
+            quad(&mut mesh, [at(cl(a + f + g), 0.0), at(cl(z - f + g), 0.0), at(cl(z - f + g - slant), 1.0), at(cl(a + f + g - slant), 1.0)], [c0, c0, c1, c1]);
+            quad(&mut mesh, [at(cl(z - f + g), 0.0), at(cl(z + g), 0.0), at(cl(z + g - slant), 1.0), at(cl(z - f + g - slant), 1.0)], [c0, t0, t1, c1]);
         }
         // a brighter edge where the film is pulled tight over the top
         let rim = Color32::from_white_alpha(46);
@@ -547,9 +593,9 @@ fn aging_quad(p: &egui::Painter, q: [Pos2; 4], dust: f32, wrap: bool, seed: u64,
                 let start = at(u + du * 0.015, v + dv * 0.015);
                 let end = at(u + du * (0.06 + r * 0.12), v + dv * (0.1 + (1.0 - r) * 0.12));
                 let mid = start + (end - start) * 0.5 + vec2(du, -dv) * (1.0 + r * 1.5);
-                let pts = vec![start, mid, end];
-                p.add(Shape::line(pts.iter().map(|&x| x + vec2(0.6, 0.8)).collect(), Stroke::new(0.9, Color32::from_black_alpha(30))));
-                p.add(Shape::line(pts, Stroke::new(0.9, Color32::from_white_alpha(80))));
+                // a soft fold in the film, its shadow just beside it
+                soft_crease(&mut cm, [start + vec2(0.6, 0.8), mid + vec2(0.6, 0.8), end + vec2(0.6, 0.8)], 1.6, Color32::from_black_alpha(22));
+                soft_crease(&mut cm, [start, mid, end], 1.4, Color32::from_white_alpha(62));
             }
         }
         p.add(Shape::mesh(cm));
@@ -724,19 +770,18 @@ fn paint_case(p: &egui::Painter, b: &CaseBox, k: &Look, light: f32) {
                         for &(a, z, c) in &sl.bands {
                             b.fill(p, face, sa.0, sa.1, v0 + a * (v1 - v0), v0 + z * (v1 - v0), shade_col(c, light));
                         }
-                        let w = b.face_width(face);
-                        if w >= 9.0 {
+                        // laid out at the spine's own size, which turning doesn't change, and
+                        // printed onto it: the print turns with the case instead of being
+                        // drawn again at each width
+                        if b.d >= 9.0 {
                             let (t0, t1) = (v0 + sl.text.0 * (v1 - v0), v0 + sl.text.1 * (v1 - v0));
-                            let len = (b.pt(face, 0.5, t1) - b.pt(face, 0.5, t0)).length();
-                            spine_text(p, b.pt(face, 0.5, (t0 + t1) / 2.0), &k.label, (w * 0.55).min((w * 0.4).max(12.0)), shade_col(sl.ink, light), len);
+                            face_text(p, b, face, ((sa.0 + sa.1) / 2.0, (t0 + t1) / 2.0), &k.label, (b.d * 0.55).min((b.d * 0.4).max(12.0)), shade_col(sl.ink, light), (t1 - t0) * b.h);
                         }
                     }
                     None => {
                         b.fill(p, face, sa.0, sa.1, sa.2, sa.3, shade_col(k.tint, light * 0.9));
-                        let w = b.face_width(face);
-                        if w >= 9.0 {
-                            let len = (b.pt(face, 0.5, 0.95) - b.pt(face, 0.5, 0.05)).length();
-                            spine_text(p, b.pt(face, 0.5, 0.5), &k.label, (w * 0.62).min((w * 0.4).max(12.0)), shade_col(text_on(k.tint), light), len);
+                        if b.d >= 9.0 {
+                            face_text(p, b, face, ((sa.0 + sa.1) / 2.0, 0.5), &k.label, (b.d * 0.62).min((b.d * 0.4).max(12.0)), shade_col(text_on(k.tint), light), 0.9 * b.h);
                         }
                     }
                 }
@@ -928,6 +973,31 @@ fn spine_picture(p: &egui::Painter, band: Rect, tex: TextureId, col: Color32, fl
             mesh.vertices.push(egui::epaint::Vertex { pos, uv: pos2(u, v), color: col });
         }
         mesh.indices.extend([0, 1, 2, 0, 2, 3]);
+        p.add(Shape::mesh(mesh));
+    }
+}
+
+/// Spine text printed onto a case's spine face: laid out once at the spine's own size (its
+/// depth across, its height along, which turning the case doesn't change) and each glyph's
+/// corners then put where they fall on the face, so the print leans and narrows with the case
+/// rather than being drawn upright again at whatever width the face has. Reads top to bottom.
+fn face_text(p: &egui::Painter, b: &CaseBox, face: Face, (um, vm): (f32, f32), text: &str, size: f32, col: Color32, max_len: f32) {
+    if b.face_width(face) < 1.0 {
+        return;
+    }
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), FontId::proportional(size), col);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_len.max(10.0));
+    let g = p.layout_job(job);
+    let (gw, gh) = (g.size().x, g.size().y);
+    let shape = egui::epaint::ClippedShape::new(Rect::EVERYTHING, Shape::galley(Pos2::ZERO, g, col));
+    for prim in p.ctx().tessellate(vec![shape], p.pixels_per_point()) {
+        let egui::epaint::Primitive::Mesh(mut mesh) = prim.primitive else { continue };
+        for vtx in &mut mesh.vertices {
+            // along the text runs down the spine; the tops of the letters face its front (+u)
+            let v = vm + (vtx.pos.x - gw / 2.0) / b.h;
+            let u = um - (vtx.pos.y - gh / 2.0) / b.d;
+            vtx.pos = b.pt(face, u, v);
+        }
         p.add(Shape::mesh(mesh));
     }
 }
@@ -1388,6 +1458,14 @@ impl App {
             self.lib.path_ix = self.tracks.iter().enumerate().map(|(i, t)| (t.path.clone(), i)).collect();
             self.lib.sorted_as = (u8::MAX, false, 0, false);
             self.lib.open = None;
+        }
+        if let Some(spin) = self.lib.dev_turn.take().filter(|_| !self.albums.is_empty()) {
+            let mut o = Open::new(0, Rect::from_center_size(pos2(300.0, 300.0), Vec2::splat(120.0)), 0.0);
+            o.spin = spin;
+            o.goal = spin;
+            // held, so it stays turned rather than settling flat
+            o.held = true;
+            self.lib.open = Some(o);
             self.lib.drag = None;
         }
         if self.lib.sorted_as != want || self.lib.found_as != self.lib.find {
@@ -1545,8 +1623,14 @@ impl App {
         out
     }
 
-    fn request_cover(&mut self, ai: usize) {
-        self.lib.visible.insert(self.albums[ai].key.clone());
+    /// An album shown at `at` on screen: its cover is wanted, before those lower down or further right.
+    fn request_cover(&mut self, ai: usize, at: Pos2) {
+        let key = self.albums[ai].key.clone();
+        // a shelf's albums count as one row even if they stand a little higher or lower
+        let rank = (at.y / 40.0).floor() * 100_000.0 + at.x;
+        let r = self.lib.rank.entry(key.clone()).or_insert(rank);
+        *r = r.min(rank);
+        self.lib.visible.insert(key);
         self.want_cover(ai);
     }
 
@@ -1627,6 +1711,32 @@ impl App {
         }
     }
 
+    /// What is being done in the background, one line each, for the spinner by the album count.
+    fn busy_lines(&self) -> Vec<String> {
+        let name = |k: &str| self.albums.iter().find(|a| a.key == k).map(|a| a.name.clone()).unwrap_or_default();
+        let mut out = vec![];
+        if self.scan.is_some() {
+            out.push("Looking through your music folders for new and changed songs".to_string());
+        }
+        out.extend(self.lookup_busy_line());
+        if let Some((k, _)) = &self.lib.ocr {
+            let more = match self.lib.ocr_queue.len() {
+                0 => String::new(),
+                n => format!(" ({n} more waiting)"),
+            };
+            out.push(format!("Reading the song names on the back of {}{more}", name(k)));
+        }
+        if let Some((k, _)) = &self.lib.spine_check {
+            let more = match self.lib.spine_queue.len() {
+                0 => String::new(),
+                n => format!(" ({n} more waiting)"),
+            };
+            out.push(format!("Checking which way up the spine of {} reads{more}", name(k)));
+        }
+        out.extend(self.check_busy_line());
+        out
+    }
+
     // ---- setlists ---------------------------------------------------------
 
     fn setlist(&mut self) -> &mut Playlist {
@@ -1673,6 +1783,7 @@ impl App {
         self.cover_center.store(usize::MAX, Ordering::Relaxed);
         self.lib.slots.clear();
         self.lib.visible.clear();
+        self.lib.rank.clear();
 
         self.library_header(ui, ctx);
         ui.add_space(4.0);
@@ -1709,10 +1820,13 @@ impl App {
         self.open_case_overlay(ui, ctx, content);
         self.drag_ghost(ctx, if sw > 1.0 { Some(panel) } else { None });
 
-        self.poll_ocr(ctx);
         self.art_editor_window(ctx);
         self.booklet_window(ctx);
 
+        // the covers loader takes those in sight first: top to bottom, left to right
+        if let Ok(mut r) = self.cover_rank.lock() {
+            *r = std::mem::take(&mut self.lib.rank);
+        }
         // keep at most a few hundred covers decoded
         if self.covers.len() > 260 {
             let keep = std::mem::take(&mut self.lib.visible);
@@ -1833,12 +1947,9 @@ impl App {
                 if found > 0 && glass_button(ui, &format!("Found online ({found})"), false).on_hover_text("Details found for albums that were missing some: see them all, and use them").clicked() {
                     self.lookup.list = true;
                 }
-                if self.lookup_working() {
-                    let tip = match self.lookup.filled {
-                        0 => "Filling in missing album details from MusicBrainz".to_string(),
-                        n => format!("Filling in missing album details from MusicBrainz: {n} album{} done so far", if n == 1 { "" } else { "s" }),
-                    };
-                    ui.spinner().on_hover_text(tip);
+                let busy = self.busy_lines();
+                if !busy.is_empty() {
+                    ui.spinner().on_hover_text(busy.join("\n"));
                 }
                 if glass_button(ui, &list_l, self.cfg.setlist_open).on_hover_text("Show / hide the playlist").clicked() {
                     self.cfg.setlist_open = !self.cfg.setlist_open;
@@ -2133,7 +2244,7 @@ impl App {
                             // the records behind, their tops showing over the one in front
                             for k in (1..n.min(6)).rev() {
                                 let b = list[(cur + k) % n];
-                                self.request_cover(b);
+                                self.request_cover(b, r.min + vec2(k as f32, 0.0));
                                 let br = r.translate(vec2(k as f32 * 9.0, -(k as f32) * 12.0));
                                 let look_b = self.look(ctx, b);
                                 p.rect_filled(br.translate(vec2(2.0, 2.0)), 2.0, Color32::from_black_alpha(70));
@@ -2145,7 +2256,7 @@ impl App {
                                 p.image(tex, br, uv, col);
                                 p.rect_stroke(br, 1.0, Stroke::new(1.0, Color32::from_black_alpha(90)), egui::StrokeKind::Inside);
                             }
-                            self.request_cover(ai);
+                            self.request_cover(ai, r.min);
                             self.lib.slots.insert(ai, r);
                             let look = self.look(ctx, ai);
                             let away = Some(ai) == open_ai || Some(ai) == dragging_album;
@@ -2196,7 +2307,7 @@ impl App {
                             }
                         }
                         Slot::Album(ai) => {
-                            self.request_cover(ai);
+                            self.request_cover(ai, r.min);
                             let id = ui.id().with(("case", ai));
                             let resp = if interactive { ui.interact(r, id, Sense::click_and_drag()) } else { ui.interact(r, id, Sense::hover()) };
                             let away = Some(ai) == open_ai || Some(ai) == dragging_album;
@@ -2563,7 +2674,7 @@ impl App {
                     o.vel = o.vel * 0.6 + 0.4 * turn / dt.max(0.004);
                     ctx.request_repaint();
                 }
-                if case_resp.drag_stopped() || (o.held && !ctx.input(|i| i.pointer.any_down())) {
+                if case_resp.drag_stopped() || (o.held && !ctx.input(|i| i.pointer.any_down()) && std::env::var("VIBES_TURN").is_err()) {
                     o.held = false;
                     // a flick carries it on to the next face
                     o.goal = ((o.spin + o.vel.clamp(-12.0, 12.0) * 0.12) / PI).round() * PI;

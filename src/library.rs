@@ -472,17 +472,75 @@ pub struct CoverReply {
 /// How far from `center` a cover may be and still be worth loading: as far as is on screen.
 pub static COVER_REACH: AtomicUsize = AtomicUsize::new(12);
 
-/// Background worker that decodes covers. Stale requests (far from `center`) are skipped.
+/// album key -> where it is on screen now (smaller first: top to bottom, left to right), for
+/// the albums the library shows this moment. Their covers are loaded before any other.
+pub type CoverRank = Arc<std::sync::Mutex<HashMap<String, f32>>>;
+
+/// Which waiting cover to load next: one on screen, the top-left one first; else in the cover
+/// flow, the one nearest the front; else the one asked for first.
+fn next_cover(waiting: &[CoverRequest], rank: &HashMap<String, f32>, center: usize) -> Option<usize> {
+    if waiting.is_empty() {
+        return None;
+    }
+    let on_screen = waiting.iter().enumerate().filter_map(|(i, r)| rank.get(&r.key).map(|&k| (i, k))).min_by(|a, b| a.1.total_cmp(&b.1));
+    if let Some((i, _)) = on_screen {
+        return Some(i);
+    }
+    if center != usize::MAX {
+        return waiting.iter().enumerate().min_by_key(|(_, r)| r.album.abs_diff(center)).map(|(i, _)| i);
+    }
+    Some(0)
+}
+
+/// Background workers that decode covers, a few side by side (music on a network share is
+/// slow to read). Stale requests (far from `center`) are skipped.
 pub fn spawn_cover_worker(
     ctx: egui::Context,
     center: Arc<AtomicUsize>,
+    rank: CoverRank,
 ) -> (std::sync::mpsc::Sender<CoverRequest>, std::sync::mpsc::Receiver<CoverReply>) {
     let (req_tx, req_rx) = std::sync::mpsc::channel::<CoverRequest>();
     let (rep_tx, rep_rx) = std::sync::mpsc::channel::<CoverReply>();
+    // requests wait here until a worker picks the most wanted one
+    let queue = Arc::new((std::sync::Mutex::new((Vec::<CoverRequest>::new(), false)), std::sync::Condvar::new()));
+    let q = queue.clone();
     std::thread::Builder::new()
-        .name("covers".into())
+        .name("covers in".into())
         .spawn(move || {
-            while let Ok(req) = req_rx.recv() {
+            for req in req_rx {
+                let (m, cv) = &*q;
+                if let Ok(mut g) = m.lock() {
+                    g.0.push(req);
+                }
+                cv.notify_one();
+            }
+            // the app is closing: the workers stop
+            let (m, cv) = &*q;
+            if let Ok(mut g) = m.lock() {
+                g.1 = true;
+            }
+            cv.notify_all();
+        })
+        .ok();
+    for n in 0..3 {
+        let (q, ctx, center, rank, rep_tx) = (queue.clone(), ctx.clone(), center.clone(), rank.clone(), rep_tx.clone());
+        std::thread::Builder::new()
+            .name(format!("covers {n}"))
+            .spawn(move || loop {
+                let req = {
+                    let (m, cv) = &*q;
+                    let Ok(mut g) = m.lock() else { return };
+                    while g.0.is_empty() && !g.1 {
+                        let Ok(next) = cv.wait(g) else { return };
+                        g = next;
+                    }
+                    if g.0.is_empty() {
+                        return;
+                    }
+                    let ranks = rank.lock().map(|r| r.clone()).unwrap_or_default();
+                    let i = next_cover(&g.0, &ranks, center.load(Ordering::Relaxed)).unwrap_or(0);
+                    g.0.remove(i)
+                };
                 let c = center.load(Ordering::Relaxed);
                 if c != usize::MAX && req.album.abs_diff(c) > COVER_REACH.load(Ordering::Relaxed) {
                     // user scrolled away; tell UI so it can re-request later
@@ -505,9 +563,9 @@ pub fn spawn_cover_worker(
                 }
                 let _ = rep_tx.send(CoverReply { key: req.key, image, skipped: false });
                 ctx.request_repaint();
-            }
-        })
-        .ok();
+            })
+            .ok();
+    }
     (req_tx, rep_rx)
 }
 
@@ -642,6 +700,21 @@ pub fn write_folder_cover(dir: &Path, data: &[u8], mime: &MimeType) -> std::io::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn covers_in_sight_come_first() {
+        let req = |album: usize, key: &str| CoverRequest { album, key: key.into(), paths: vec![] };
+        let waiting = vec![req(0, "back"), req(1, "lower right"), req(2, "top left"), req(3, "lower left")];
+        let mut rank = HashMap::new();
+        rank.insert("lower right".to_string(), 100_900.0);
+        rank.insert("top left".to_string(), 10.0);
+        rank.insert("lower left".to_string(), 100_010.0);
+        assert_eq!(next_cover(&waiting, &rank, usize::MAX), Some(2));
+        // nothing in sight: in the cover flow the one nearest the front, else the first asked
+        assert_eq!(next_cover(&waiting, &HashMap::new(), 3), Some(3));
+        assert_eq!(next_cover(&waiting, &HashMap::new(), usize::MAX), Some(0));
+        assert_eq!(next_cover(&[], &rank, 0), None);
+    }
 
 
     #[test]

@@ -110,7 +110,7 @@ fn human(bytes: u64) -> String {
 }
 
 /// Opens a folder in Explorer, Finder or the like.
-fn reveal(p: &Path) {
+pub(crate) fn reveal(p: &Path) {
     #[cfg(windows)]
     let cmd = "explorer";
     #[cfg(target_os = "macos")]

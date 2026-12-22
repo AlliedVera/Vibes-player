@@ -59,6 +59,14 @@ pub fn get_json_mb(url: &str) -> Result<serde_json::Value, String> {
     serde_json::from_slice(&body).map_err(|e| format!("unexpected answer: {e}"))
 }
 
+/// An answer from a service that answers at once (Deezer): given up on soon.
+pub fn get_json_fast(url: &str) -> Result<serde_json::Value, String> {
+    let mut c = curl(12);
+    c.args(["--connect-timeout", "6", "--retry", "1", "--retry-delay", "1"]).arg("--url").arg(url);
+    let body = run(c)?;
+    serde_json::from_slice(&body).map_err(|e| format!("unexpected answer: {e}"))
+}
+
 /// A picture (or the Cover Art Archive's list of them). A missing one answers at once.
 pub fn get_pic(url: &str) -> Result<Vec<u8>, String> {
     let mut c = curl(25);

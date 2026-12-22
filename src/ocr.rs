@@ -272,6 +272,34 @@ fn similarity(a: &str, b: &str) -> f32 {
     1.0 - prev[b.len()] as f32 / a.len().max(b.len()) as f32
 }
 
+/// How well the lines read as the given names (an album's name and artist, on its spine): for
+/// each name, how close the closest line comes, added up. Text read upside down scores low.
+pub fn name_score(lines: &[Line], names: &[&str]) -> f32 {
+    let lines_n: Vec<String> = lines.iter().map(|l| norm(&clean(&l.text))).filter(|l| !l.is_empty()).collect();
+    names
+        .iter()
+        .map(|n| norm(n))
+        .filter(|n| n.len() >= 2)
+        .map(|n| {
+            lines_n
+                .iter()
+                .map(|l| {
+                    let whole = l.split(' ').collect::<Vec<_>>();
+                    // the name inside a longer line ("ARTIST  ALBUM  CAT-123")
+                    let inside = (0..whole.len()).flat_map(|a| (a + 1..=whole.len()).map(move |b| (a, b))).map(|(a, b)| similarity(&n, &whole[a..b].join(" "))).fold(0.0, f32::max);
+                    similarity(&n, l).max(inside)
+                })
+                .fold(0.0, f32::max)
+        })
+        .sum()
+}
+
+/// How many letters and digits the lines hold, in words of three or more: what upside down
+/// text, read anyway, rarely makes.
+pub fn word_letters(lines: &[Line]) -> usize {
+    lines.iter().flat_map(|l| l.text.split_whitespace()).filter(|w| w.chars().filter(|c| c.is_alphanumeric()).count() >= 3).map(|w| w.chars().filter(|c| c.is_alphanumeric()).count()).sum()
+}
+
 /// Finds each title among the lines; at most one song per line.
 pub fn match_titles(titles: &[String], lines: &[Line]) -> Vec<Spot> {
     let lines_n: Vec<String> = lines.iter().map(|l| norm(&clean(&l.text))).collect();

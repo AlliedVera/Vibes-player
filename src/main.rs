@@ -4,6 +4,7 @@ mod analysis;
 mod audio;
 mod backup;
 mod ipod;
+mod integrity;
 mod ipod_db;
 mod booklet;
 mod case_skin;
@@ -168,6 +169,8 @@ struct Config {
     meta_auto: u8,
     /// details found online may change song names and numbers (off: only the album's own details)
     meta_titles: bool,
+    /// albums whose spine picture was checked to read the same way as the rest (or turned by hand)
+    spine_upright: std::collections::HashSet<String>,
     /// album key -> looked up by itself already: 1 nothing sure found, 2 found, 3 details used
     meta_checked: HashMap<String, u8>,
     /// album key -> the MusicBrainz release suggested for it
@@ -216,7 +219,7 @@ impl Default for Config {
                 folders.push(Source { path: m, enabled: true });
             }
         }
-        Self { folders, volume: 0.8, on_top: false, show_list: true, mosaic: false, listen_all: true, repeat: 0, shuffle: 0, resume: None, last_album: String::new(), view: 0, last_full: 0, normal_size: [345.0, 525.0], mini_size: [250.0, 250.0], balance: false, balance_target: None, eq_on: true, lib_mode: 0, lib_sort: 0, lib_desc: false, lib_rows: false, lib_zoom: 1.0, lib_format: 0, lib_mix: false, tray: false, lib_size: [1180.0, 780.0], setlist_open: false, playlists: vec![], playlist: 0, case_art: HashMap::new(), case_spots: HashMap::new(), case_back_list: vec![], case_gen: HashMap::new(), case_format: HashMap::new(), booklets: HashMap::new(), plays: HashMap::new(), played_secs: 0.0, listen_since: 0, stats_top: 5, stats_kind: 0, meta_auto: 1, meta_titles: false, meta_checked: HashMap::new(), meta_found: HashMap::new(), mb_release: HashMap::new(), update_check: true, update_last: 0, eq_default: [0.0; 12], eq_tracks: HashMap::new(), eq_albums: HashMap::new(), eq2_default: eq::Curve::default(), eq2_tracks: HashMap::new(), eq2_albums: HashMap::new(), eq2_stations: HashMap::new(), tidy_folder: tidy::DEFAULT_FOLDER.into(), tidy_file: tidy::DEFAULT_FILE.into(), heard: HashMap::new(), dust_since: 0, theme: theme::GLASS, accent: 0, accent_own: [84, 156, 240], pixel_covers: true, vis: false, vis_style: 0, vis_auto: 0, radio: Default::default() }
+        Self { folders, volume: 0.8, on_top: false, show_list: true, mosaic: false, listen_all: true, repeat: 0, shuffle: 0, resume: None, last_album: String::new(), view: 0, last_full: 0, normal_size: [345.0, 525.0], mini_size: [250.0, 250.0], balance: false, balance_target: None, eq_on: true, lib_mode: 0, lib_sort: 0, lib_desc: false, lib_rows: false, lib_zoom: 1.0, lib_format: 0, lib_mix: false, tray: false, lib_size: [1180.0, 780.0], setlist_open: false, playlists: vec![], playlist: 0, case_art: HashMap::new(), case_spots: HashMap::new(), case_back_list: vec![], case_gen: HashMap::new(), case_format: HashMap::new(), booklets: HashMap::new(), plays: HashMap::new(), played_secs: 0.0, listen_since: 0, stats_top: 5, stats_kind: 0, meta_auto: 1, meta_titles: false, spine_upright: Default::default(), meta_checked: HashMap::new(), meta_found: HashMap::new(), mb_release: HashMap::new(), update_check: true, update_last: 0, eq_default: [0.0; 12], eq_tracks: HashMap::new(), eq_albums: HashMap::new(), eq2_default: eq::Curve::default(), eq2_tracks: HashMap::new(), eq2_albums: HashMap::new(), eq2_stations: HashMap::new(), tidy_folder: tidy::DEFAULT_FOLDER.into(), tidy_file: tidy::DEFAULT_FILE.into(), heard: HashMap::new(), dust_since: 0, theme: theme::GLASS, accent: 0, accent_own: [84, 156, 240], pixel_covers: true, vis: false, vis_style: 0, vis_auto: 0, radio: Default::default() }
     }
 }
 
@@ -438,6 +441,8 @@ struct App {
     cover_tx: Sender<CoverRequest>,
     cover_rx: Receiver<CoverReply>,
     cover_center: Arc<AtomicUsize>,
+    /// where the library shows each album this moment, for the cover loader
+    cover_rank: library::CoverRank,
     white: TextureHandle,
     ambient: HashMap<String, TextureHandle>,
     amb_cur: Option<String>,
@@ -482,6 +487,8 @@ struct App {
     /// the play and skip keys of the keyboard, and Windows' own player
     keys: Option<media_keys::Keys>,
     settings_tab: usize,
+    /// the file check, and what it found
+    check: integrity::FileCheck,
     editor: Option<Editor>,
     status: String,
     pending_drop_art: Option<Vec<u8>>,
@@ -543,7 +550,8 @@ impl App {
             .unwrap_or_default();
 
         let cover_center = Arc::new(AtomicUsize::new(usize::MAX));
-        let (cover_tx, cover_rx) = spawn_cover_worker(cc.egui_ctx.clone(), cover_center.clone());
+        let cover_rank: library::CoverRank = Default::default();
+        let (cover_tx, cover_rx) = spawn_cover_worker(cc.egui_ctx.clone(), cover_center.clone(), cover_rank.clone());
         let white = cc.egui_ctx.load_texture(
             "white",
             rounded_white(),
@@ -566,6 +574,7 @@ impl App {
             cover_tx,
             cover_rx,
             cover_center,
+            cover_rank,
             white,
             ambient: HashMap::new(),
             amb_cur: None,
@@ -605,6 +614,7 @@ impl App {
             tray: None,
             keys: None,
             settings_tab: 0,
+            check: Default::default(),
             editor: None,
             status: String::new(),
             pending_drop_art: None,
@@ -911,6 +921,10 @@ impl App {
             return;
         }
         self.cover_center.store(first, Ordering::Relaxed);
+        // not in the library: nothing there is in sight
+        if let Ok(mut r) = self.cover_rank.lock() {
+            r.clear();
+        }
         library::COVER_REACH.store(places.iter().map(|&v| self.view[v].abs_diff(first)).max().unwrap_or(0).max(12), Ordering::Relaxed);
         let center = self.cf_pos.round() as i64;
         for &vi in places {
@@ -2065,8 +2079,8 @@ impl App {
     }
 
     fn settings_page(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        const TABS: [&str; 7] = ["Folders", "Playback", "Window", "Data", "Stats", "About", "Look"];
-        const ORDER: [usize; 7] = [0, 1, 6, 2, 3, 4, 5];
+        const TABS: [&str; 8] = ["Folders", "Playback", "Window", "Data", "Stats", "About", "Look", "File check"];
+        const ORDER: [usize; 8] = [0, 1, 6, 2, 3, 7, 4, 5];
         self.settings_tab = self.settings_tab.min(TABS.len() - 1);
         let mut changed = false;
         ui.horizontal(|ui| {
@@ -2179,12 +2193,12 @@ impl App {
                         self.user_volume(v);
                     }
                     ui.add_space(8.0);
-                    ui.label("Albums with missing details").on_hover_text("No tags, no year or no cover: looked up on MusicBrainz");
+                    ui.label("Albums with missing details").on_hover_text("No tags, no year or no cover: looked up on Deezer, with back covers from MusicBrainz");
                     for (i, m) in lookup::AUTO_MODES.iter().enumerate() {
                         ui.radio_value(&mut self.cfg.meta_auto, i as u8, *m).on_hover_text(lookup::AUTO_TIPS[i]);
                     }
                     ui.checkbox(&mut self.cfg.meta_titles, "Change song names")
-                        .on_hover_text("Song names and numbers are taken from MusicBrainz too, but only for songs that are clearly the same song. Off: only the album name, artist, year and pictures are used");
+                        .on_hover_text("Song names and numbers are taken from the album found online too, but only for songs that are clearly the same song. Off: only the album name, artist, year and pictures are used");
                     ui.add_space(8.0);
                     let tip = "Listens to the songs one by one in the background. Off: only the one playing. Each song is done once and kept in the data folder";
                     if ui.checkbox(&mut self.cfg.listen_all, "Find the tempo and key of every song").on_hover_text(tip).changed() {
@@ -2208,6 +2222,7 @@ impl App {
                 3 => self.backup_page(ui),
                 4 => self.stats_page(ui),
                 6 => self.look_page(ui, ctx),
+                7 => self.check_page(ui, ctx),
                 _ => {
                     egui::ScrollArea::vertical().id_salt("about").auto_shrink([false, false]).show(ui, |ui| {
                     ui.label(egui::RichText::new("Vibes").size(theme::ts(17.0)).strong());
@@ -3399,6 +3414,19 @@ impl App {
             }
             self.lookup_fake();
             // VIBES_UNDO_LOOKUP=1: puts the first album that had online details used back as it was
+            self.check_dev(ctx);
+            // VIBES_TURN=degrees: the first album's case opened and turned that far (-90 shows its
+            // spine), with a spine Vibes made if it has none
+            if let Some(d) = std::env::var("VIBES_TURN").ok().and_then(|v| v.parse::<f32>().ok()) {
+                if let Some(k) = self.albums.first().map(|a| a.key.clone()) {
+                    self.cfg.case_format.insert(k.clone(), media::CD);
+                    let g = self.cfg.case_gen.entry(k).or_insert([0, 0]);
+                    if g[1] == 0 {
+                        g[1] = 1;
+                    }
+                    self.lib.dev_turn = Some(d.to_radians());
+                }
+            }
             if std::env::var("VIBES_UNDO_LOOKUP").is_ok() {
                 if let Some(ai) = (0..self.albums.len()).find(|&ai| lookup::has_undo(&self.albums[ai].key)) {
                     self.undo_lookup(ai);
@@ -3652,6 +3680,11 @@ impl eframe::App for App {
         self.balance_tick(ctx);
         self.listen_tick();
         self.lookup_tick(ctx);
+        // song names read off back covers, wherever you are in the app
+        self.poll_ocr(ctx);
+        // spines turned to read the same way
+        self.poll_spine_check(ctx);
+        self.poll_check();
         self.update_tick(ctx);
         if self.scan.is_some() {
             ctx.request_repaint_after(Duration::from_millis(300));

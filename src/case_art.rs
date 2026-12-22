@@ -53,7 +53,7 @@ fn part_name(part: u8) -> &'static str {
 }
 
 /// What the part is called for this format.
-fn part_label(part: u8, fmt: u8) -> &'static str {
+pub(crate) fn part_label(part: u8, fmt: u8) -> &'static str {
     match (part, fmt) {
         (ART_MEDIA, TAPE) => "Tape",
         (ART_MEDIA, VINYL) => "Record",
@@ -98,6 +98,77 @@ fn to_color_image(img: &RgbaImage) -> egui::ColorImage {
 }
 
 /// The largest box of `a` (width : height) that fits in `w` x `h`, centred.
+static OCR_TMP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Reads the text on a picture not saved anywhere (through a file of its own for a moment).
+fn read_image(img: &RgbaImage) -> Option<Vec<crate::ocr::Line>> {
+    let n = OCR_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let p = std::env::temp_dir().join(format!("vibes-read-{}-{n}.png", std::process::id()));
+    img.save(&p).ok()?;
+    let r = crate::ocr::recognize(&p).ok();
+    let _ = std::fs::remove_file(&p);
+    r
+}
+
+/// A picture turned upside down, and the text read on it so.
+fn read_turned(path: &std::path::Path) -> Option<(RgbaImage, Vec<crate::ocr::Line>)> {
+    let img = image::imageops::rotate180(&image::open(path).ok()?.to_rgba8());
+    let lines = read_image(&img)?;
+    Some((img, lines))
+}
+
+/// Whether a spine reads the other way round from Vibes's spines: its text should run top to
+/// bottom, so it reads left to right on a case lying in a pile (its top to the left). Read both
+/// ways round; the way that finds the album's name, else more real words, wins. None: can't tell.
+fn spine_turned(path: &std::path::Path, names: &[String]) -> Option<bool> {
+    let img = image::open(path).ok()?.to_rgba8();
+    // laid down as in a pile, and made big enough to read
+    let flat = image::imageops::rotate270(&img);
+    let scale = (64.0 / flat.height().max(1) as f32).max(1.0);
+    let flat = image::imageops::resize(&flat, (flat.width() as f32 * scale) as u32, (flat.height() as f32 * scale) as u32, image::imageops::FilterType::CatmullRom);
+    // a margin round it: text right at the edge is often missed
+    let mut padded = RgbaImage::from_pixel(flat.width() + 40, flat.height() + 40, image::Rgba([255, 255, 255, 255]));
+    image::imageops::overlay(&mut padded, &flat, 20, 20);
+    let a = read_image(&padded)?;
+    let b = read_image(&image::imageops::rotate180(&padded))?;
+    let names: Vec<&str> = names.iter().map(|s| s.as_str()).filter(|s| !s.trim().is_empty() && *s != "Unknown Artist").collect();
+    let (sa, sb) = (crate::ocr::name_score(&a, &names), crate::ocr::name_score(&b, &names));
+    if std::env::var("VIBES_SHOT").is_ok() {
+        eprintln!("spine {}: as is {sa:.2} {:?}, turned {sb:.2} {:?}", path.display(), a.iter().map(|l| &l.text).collect::<Vec<_>>(), b.iter().map(|l| &l.text).collect::<Vec<_>>());
+    }
+    if (sa - sb).abs() >= 0.3 && sa.max(sb) >= 0.6 {
+        return Some(sb > sa);
+    }
+    let (la, lb) = (crate::ocr::word_letters(&a), crate::ocr::word_letters(&b));
+    if la.abs_diff(lb) >= 4 && la.max(lb) >= 2 * la.min(lb).max(2) {
+        return Some(lb > la);
+    }
+    None
+}
+
+/// Where a record's label is on a photo of the whole record: the middle, if the ring round it is
+/// the black of the vinyl. None if the picture is the label already.
+fn record_label(img: &RgbaImage) -> Option<Rect> {
+    let (w, h) = (img.width() as f32, img.height() as f32);
+    let side = w.min(h);
+    let c = pos2(w / 2.0, h / 2.0);
+    let mut dark = 0;
+    let n = 72;
+    for k in 0..n {
+        let a = k as f32 / n as f32 * std::f32::consts::TAU;
+        // between the label and the edge of the record
+        let r = side * if k % 2 == 0 { 0.30 } else { 0.40 };
+        let (x, y) = ((c.x + r * a.cos()) as u32, (c.y + r * a.sin()) as u32);
+        let p = img.get_pixel(x.min(img.width() - 1), y.min(img.height() - 1));
+        let (mx, mn) = (p[0].max(p[1]).max(p[2]) as i32, p[0].min(p[1]).min(p[2]) as i32);
+        if mx < 70 && mx - mn < 30 {
+            dark += 1;
+        }
+    }
+    // a label is about a third across a record: a little more, so none of it is lost
+    (dark * 10 >= n * 7).then(|| Rect::from_center_size(c, vec2(side * 0.36, side * 0.36)))
+}
+
 fn fit(w: f32, h: f32, a: f32) -> Rect {
     let (cw, ch) = if w / h > a { (h * a, h) } else { (w, w / a) };
     Rect::from_center_size(pos2(w / 2.0, h / 2.0), vec2(cw, ch))
@@ -574,6 +645,9 @@ impl App {
             Ok(()) => {
                 *self.cfg.case_art.entry(ed.key.clone()).or_default() |= ed.part;
                 self.lib.art_tex.remove(&(ed.key.clone(), ed.part));
+                if ed.part == ART_SPINE {
+                    self.queue_spine_check(&ed.key.clone());
+                }
                 ed.msg = format!("{} saved", part_label(ed.part, ed.fmt));
                 if ed.part == ART_BACK {
                     self.start_ocr(&ed.key);
@@ -588,24 +662,119 @@ impl App {
     /// A back picture found online, cut to the shape of this album's back (a CD's tray card loses
     /// its folded ends) and kept as if put in by hand; its song names are then read.
     pub(super) fn save_back_picture(&mut self, ai: usize, bytes: &[u8]) -> Result<(), String> {
+        self.save_part_picture(ai, ART_BACK, bytes, false)
+    }
+
+    /// A picture of one part found online, cut to its shape here and kept as if put in by hand.
+    /// A spine laid on its side is stood up; `on_tray`: the spine is the folded end of a tray card
+    /// scanned whole. A back's song names are then read.
+    pub(super) fn save_part_picture(&mut self, ai: usize, part: u8, bytes: &[u8], on_tray: bool) -> Result<(), String> {
         let key = self.albums[ai].key.clone();
         let fmt = self.fmt_of(ai);
-        let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?.to_rgba8();
-        let c = fit(img.width() as f32, img.height() as f32, aspect(ART_BACK, fmt));
+        let mut img = image::load_from_memory(bytes).map_err(|e| e.to_string())?.to_rgba8();
+        let a = aspect(part, fmt);
+        let c = if part == ART_SPINE && on_tray {
+            // the end of a tray card: 6.5 of its 151 mm
+            let w = (img.width() as f32 * 6.5 / 151.0).max(1.0);
+            Rect::from_min_size(egui::Pos2::ZERO, vec2(w, img.height() as f32))
+        } else {
+            if part == ART_SPINE && img.width() > img.height() {
+                img = image::imageops::rotate90(&img);
+            }
+            fit(img.width() as f32, img.height() as f32, a)
+        };
+        // a record photographed whole: only its label in the middle is wanted
+        let c = if part == ART_MEDIA && fmt == VINYL { record_label(&img).unwrap_or(c) } else { c };
         let piece = image::imageops::crop_imm(&img, c.left().max(0.0) as u32, c.top().max(0.0) as u32, c.width().max(1.0) as u32, c.height().max(1.0) as u32).to_image();
-        let (w, h) = out_size(ART_BACK, fmt);
+        let (w, h) = out_size(part, fmt);
         let out = image::imageops::resize(&piece, w, h, image::imageops::FilterType::Triangle);
-        let path = art_path(&key, ART_BACK).ok_or("No place to save pictures")?;
+        let path = art_path(&key, part).ok_or("No place to save pictures")?;
         if let Some(d) = path.parent() {
             let _ = std::fs::create_dir_all(d);
         }
         crate::data::save_png_safely(&out, &path)?;
-        *self.cfg.case_art.entry(key.clone()).or_default() |= ART_BACK;
-        self.lib.art_tex.remove(&(key.clone(), ART_BACK));
-        if self.lib.ocr.is_none() {
-            self.start_ocr(&key);
+        *self.cfg.case_art.entry(key.clone()).or_default() |= part;
+        self.lib.art_tex.remove(&(key.clone(), part));
+        if part == ART_BACK {
+            // its song names are read, so they can be clicked on the back; a scan the wrong way
+            // up is turned over
+            self.cfg.case_spots.remove(&key);
+            self.lib.ocr_turn_ok.insert(key.clone());
+            self.queue_ocr(&key);
+        }
+        if part == ART_SPINE {
+            self.queue_spine_check(&key);
         }
         Ok(())
+    }
+
+    /// Checks a spine picture reads the same way round as the rest: next, if another is checked.
+    pub(super) fn queue_spine_check(&mut self, key: &str) {
+        self.cfg.spine_upright.remove(key);
+        if !self.lib.spine_queue.iter().any(|k| k == key) {
+            self.lib.spine_queue.push(key.to_string());
+        }
+    }
+
+    /// Spines checked one at a time in the background; those saved before are looked over once.
+    pub(super) fn poll_spine_check(&mut self, ctx: &egui::Context) {
+        if !self.lib.spines_swept && !self.albums.is_empty() {
+            self.lib.spines_swept = true;
+            let mut keys: Vec<String> = self.cfg.case_art.iter().filter(|(k, b)| *b & ART_SPINE != 0 && !self.cfg.spine_upright.contains(*k)).map(|(k, _)| k.clone()).collect();
+            keys.sort();
+            for k in keys {
+                if !self.lib.spine_queue.contains(&k) {
+                    self.lib.spine_queue.push(k);
+                }
+            }
+        }
+        if let Some((key, rx)) = &self.lib.spine_check {
+            let res = match rx.try_recv() {
+                Ok(r) => r,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                    return;
+                }
+                Err(_) => None,
+            };
+            let key = key.clone();
+            self.lib.spine_check = None;
+            // a hand turn while it was being read wins
+            if !self.cfg.spine_upright.contains(&key) {
+                if res == Some(true) {
+                    if let Some(path) = art_path(&key, ART_SPINE) {
+                        if let Ok(img) = image::open(&path) {
+                            if crate::data::save_png_safely(&image::imageops::rotate180(&img.to_rgba8()), &path).is_ok() {
+                                self.lib.art_tex.remove(&(key.clone(), ART_SPINE));
+                                if std::env::var("VIBES_SHOT").is_ok() {
+                                    eprintln!("spine turned over: {key}");
+                                }
+                            }
+                        }
+                    }
+                }
+                self.cfg.spine_upright.insert(key);
+            }
+        }
+        // the next, when no case art window is open (its picture may be about to change)
+        if self.lib.spine_check.is_some() || self.lib.art_editor.is_some() || self.lib.spine_queue.is_empty() {
+            return;
+        }
+        let key = self.lib.spine_queue.remove(0);
+        let Some(ai) = self.albums.iter().position(|a| a.key == key) else { return };
+        let Some(path) = art_path(&key, ART_SPINE).filter(|p| p.exists()) else {
+            self.cfg.spine_upright.insert(key);
+            return;
+        };
+        let a = &self.albums[ai];
+        let names = vec![a.name.clone(), a.artist.clone()];
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(spine_turned(&path, &names));
+            c.request_repaint();
+        });
+        self.lib.spine_check = Some((key, rx));
     }
 
     /// Turns the saved picture of this part upside down, in place.
@@ -615,6 +784,11 @@ impl App {
             Ok(img) => match crate::data::save_png_safely(&image::imageops::rotate180(&img.to_rgba8()), &path) {
                 Ok(()) => {
                     self.lib.art_tex.remove(&(ed.key.clone(), ed.part));
+                    if ed.part == ART_SPINE {
+                        // your way round is kept
+                        self.lib.spine_queue.retain(|k| *k != ed.key);
+                        self.cfg.spine_upright.insert(ed.key.clone());
+                    }
                     ed.msg = format!("{} turned upside down", part_label(ed.part, ed.fmt));
                 }
                 Err(e) => ed.msg = format!("Couldn't save: {e}"),
@@ -637,12 +811,50 @@ impl App {
         ed.msg = "Back to the default".into();
     }
 
-    /// Reads the text on an album's saved back picture in the background.
+    /// Reads the text on an album's saved back picture in the background, next if another is
+    /// being read (a back saved by hand goes before those found online).
     pub(super) fn start_ocr(&mut self, key: &str) {
+        if self.lib.ocr.as_ref().is_some_and(|(k, _)| k != key) {
+            self.lib.ocr_queue.retain(|k| k != key);
+            self.lib.ocr_queue.insert(0, key.to_string());
+            return;
+        }
+        self.run_ocr(key);
+    }
+
+    /// The same for a back found online: after the others waiting.
+    pub(super) fn queue_ocr(&mut self, key: &str) {
+        if self.lib.ocr.is_some() {
+            if !self.lib.ocr_queue.iter().any(|k| k == key) {
+                self.lib.ocr_queue.push(key.to_string());
+            }
+            return;
+        }
+        self.run_ocr(key);
+    }
+
+    fn run_ocr(&mut self, key: &str) {
         let Some(path) = art_path(key, ART_BACK) else { return };
         let (tx, rx) = std::sync::mpsc::channel();
+        let turn_ok = self.lib.ocr_turn_ok.remove(key);
+        let titles: Vec<String> = self.albums.iter().find(|a| a.key == key).map(|a| a.tracks.iter().map(|&t| self.tracks[t].title.clone()).collect()).unwrap_or_default();
         std::thread::spawn(move || {
-            let _ = tx.send(crate::ocr::recognize(&path));
+            let res = crate::ocr::recognize(&path);
+            let res = match res {
+                // fewer than half the songs found: perhaps it was scanned upside down
+                Ok(lines) if turn_ok && crate::ocr::match_titles(&titles, &lines).len() * 2 < titles.len() => {
+                    let found = crate::ocr::match_titles(&titles, &lines).len();
+                    match read_turned(&path) {
+                        Some((img, turned)) if crate::ocr::match_titles(&titles, &turned).len() > found + 1 => {
+                            let _ = crate::data::save_png_safely(&img, &path);
+                            Ok(turned)
+                        }
+                        _ => Ok(lines),
+                    }
+                }
+                r => r,
+            };
+            let _ = tx.send(res);
         });
         self.lib.ocr = Some((key.to_string(), rx));
         self.lib.ocr_msg = None;
@@ -660,6 +872,16 @@ impl App {
         };
         let key = key.clone();
         self.lib.ocr = None;
+        // it may have been turned over
+        self.lib.art_tex.remove(&(key.clone(), ART_BACK));
+        // the next back waiting to be read
+        while !self.lib.ocr_queue.is_empty() {
+            let next = self.lib.ocr_queue.remove(0);
+            if self.albums.iter().any(|a| a.key == next) {
+                self.run_ocr(&next);
+                break;
+            }
+        }
         let Some(ai) = self.albums.iter().position(|a| a.key == key) else { return };
         let titles: Vec<String> = self.albums[ai].tracks.iter().map(|&t| self.tracks[t].title.clone()).collect();
         let mut none = false;
@@ -694,6 +916,10 @@ impl App {
         }
         if std::env::var("VIBES_SHOT").is_ok() {
             eprintln!("text on the back: {msg}");
+        }
+        // read without the case art window open on it (a back found online): say so below
+        if self.lib.art_editor.as_ref().is_none_or(|e| e.key != key) {
+            self.status = format!("{}: {}", self.albums[ai].name, msg.replace(": click them on the case", ". Click them on the back of the case"));
         }
         self.lib.ocr_msg = Some((key, msg));
     }
@@ -919,11 +1145,11 @@ impl App {
             Some(t) => {
                 let (ow, oh) = out_size(ed.part, ed.fmt);
                 if ed.part == ART_SPINE {
-                    // the strip laid on its side (a quarter turn clockwise), so it can be read
+                    // the strip laid on its side, its top to the left, as cases lying in a pile show it
                     let r = Rect::from_center_size(shown.center(), vec2(320.0, (320.0 * ow as f32 / oh as f32).max(14.0)));
                     let mut mesh = egui::Mesh::with_texture(t);
                     let c = Color32::WHITE;
-                    for (pos, uv) in [(r.left_top(), pos2(0.0, 1.0)), (r.right_top(), pos2(0.0, 0.0)), (r.right_bottom(), pos2(1.0, 0.0)), (r.left_bottom(), pos2(1.0, 1.0))] {
+                    for (pos, uv) in [(r.left_top(), pos2(1.0, 0.0)), (r.right_top(), pos2(1.0, 1.0)), (r.right_bottom(), pos2(0.0, 1.0)), (r.left_bottom(), pos2(0.0, 0.0))] {
                         mesh.vertices.push(egui::epaint::Vertex { pos, uv, color: c });
                     }
                     mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
@@ -1549,4 +1775,28 @@ fn clamp_view(v: Rect) -> Rect {
 /// Where a song box's curve handle is: on a short stalk above the middle of its top.
 fn bend_handle(s: &crate::ocr::Spot, full: Rect) -> Pos2 {
     s.side_middles(full)[0] + egui::emath::Rot2::from_angle(s.angle.to_radians()) * vec2(0.0, -20.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_whole_record_is_cut_to_its_label() {
+        // black vinyl with a red label a third across, on a white background
+        let mut img = RgbaImage::from_pixel(600, 600, image::Rgba([250, 250, 250, 255]));
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            let d = ((x as f32 - 300.0).powi(2) + (y as f32 - 300.0).powi(2)).sqrt();
+            if d < 100.0 {
+                *p = image::Rgba([200, 30, 30, 255]);
+            } else if d < 295.0 {
+                *p = image::Rgba([12, 12, 14, 255]);
+            }
+        }
+        let r = record_label(&img).expect("seen as a whole record");
+        assert!((r.width() - 216.0).abs() < 1.0 && (r.center().x - 300.0).abs() < 1.0);
+        // a picture of just the label is left as it is
+        let label = RgbaImage::from_pixel(400, 400, image::Rgba([200, 30, 30, 255]));
+        assert!(record_label(&label).is_none());
+    }
 }

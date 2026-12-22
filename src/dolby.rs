@@ -250,6 +250,21 @@ impl DolbySource {
         if rate == 0 { Err("no main program".into()) } else { Ok(rate) }
     }
 
+    /// Decodes every frame of a Dolby file, for the file check: (frames, how many broken, the
+    /// time of the first broken one, the song's length).
+    pub fn check(path: &Path) -> Result<(usize, usize, Option<f64>, f64), String> {
+        let mut s = Self::open(path)?;
+        let n = s.idx.offsets.len();
+        let (mut bad, mut first) = (0, None);
+        for i in 1..n {
+            if s.decode(i).is_err() {
+                bad += 1;
+                first.get_or_insert(s.secs(i));
+            }
+        }
+        Ok((n, bad, first, s.secs(n)))
+    }
+
     fn secs(&self, i: usize) -> f64 {
         self.idx.starts.get(i).copied().unwrap_or(self.idx.end) as f64 / self.idx.timescale as f64
     }

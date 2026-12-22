@@ -15,7 +15,7 @@ pub const AUTO_MODES: [&str; 3] = ["Off", "Suggest", "Fill in by itself"];
 pub const AUTO_TIPS: [&str; 3] = [
     "Only look albums up when you ask",
     "Look up albums with missing details in the background and offer what was found",
-    "Look them up and fill in what is missing when the match is sure, back covers included; nothing you have is changed",
+    "Look them up and fill in what is missing when the match is sure, back covers, spines and discs included; nothing you have is changed",
 ];
 
 /// meta_checked: what happened when an album was looked up by itself.
@@ -68,9 +68,51 @@ pub struct Release {
     /// the Cover Art Archive has its front, its back
     pub front: bool,
     pub back: bool,
+    /// Deezer's big cover picture (empty for a MusicBrainz release)
+    pub cover_url: String,
+    /// the barcode, to find the same edition on MusicBrainz
+    pub upc: String,
+    /// for a Deezer album: the same edition on MusicBrainz, for its back cover and booklet
+    pub mb: String,
+    /// MusicBrainz was asked about it already
+    pub asked_mb: bool,
+}
+
+/// An album found on Deezer (else it is a MusicBrainz release).
+fn is_dz(id: &str) -> bool {
+    id.starts_with("dz:")
+}
+
+/// A small cover for a found album.
+fn thumb_url(id: &str) -> String {
+    match id.strip_prefix("dz:") {
+        Some(n) => format!("https://api.deezer.com/album/{}/image?size=medium", net::enc(n)),
+        None => format!("https://coverartarchive.org/release/{}/front-250", net::enc(id)),
+    }
 }
 
 impl Release {
+    /// Its release on MusicBrainz, whose pictures the Cover Art Archive keeps.
+    fn caa(&self) -> &str {
+        if is_dz(&self.found.id) { &self.mb } else { &self.found.id }
+    }
+
+    /// A Deezer album with what MusicBrainz knows of the same edition: its back cover, and the
+    /// year the album first came out.
+    fn with_mb(mut self, mb: Option<Release>) -> Release {
+        self.asked_mb = true;
+        if let Some(m) = mb {
+            self.first_year = [m.first_year, m.found.year, self.found.year].into_iter().filter(|&y| y > 0).min().unwrap_or(0);
+            self.mb = m.found.id;
+            self.found.group = m.found.group;
+            self.back = m.back;
+            if self.fmt.is_none() {
+                self.fmt = m.fmt;
+            }
+        }
+        self
+    }
+
     /// The year to write: when the album first came out, else this edition's.
     fn year(&self) -> u32 {
         if self.first_year > 0 { self.first_year } else { self.found.year }
@@ -86,18 +128,28 @@ enum Mode {
 }
 
 enum Job {
-    Search { key: String, seq: u32, name: String, artist: String, auto: bool },
+    /// `mb`: on MusicBrainz (Deezer had nothing)
+    Search { key: String, seq: u32, name: String, artist: String, auto: bool, mb: bool },
     Details { key: String, id: String, mode: Mode },
+    /// the MusicBrainz edition of a Deezer album: by its barcode, else by name and number of songs
+    Extras { key: String, id: String, upc: String, name: String, artist: String, tracks: u32, mode: Mode },
 }
 
 /// Pictures to fetch for a release.
 #[derive(Clone)]
 struct PicsWant {
     id: String,
+    /// Deezer's cover, if it is a Deezer album
+    front_url: String,
+    /// its MusicBrainz release, for the Cover Art Archive
+    caa: String,
     group: String,
     front: bool,
     back: bool,
     booklet: bool,
+    spine: bool,
+    /// the disc, tape or record label
+    media: bool,
 }
 
 /// Pictures fetched for a release.
@@ -105,6 +157,9 @@ struct PicsWant {
 struct Pics {
     front: Option<Vec<u8>>,
     back: Option<Vec<u8>>,
+    /// the spine, and whether it is the end of a tray card scanned whole
+    spine: Option<(Vec<u8>, bool)>,
+    media: Option<Vec<u8>>,
     /// (file type, bytes) of each page, in order
     booklet: Vec<(String, Vec<u8>)>,
 }
@@ -112,9 +167,12 @@ struct Pics {
 enum Reply {
     Search { key: String, seq: u32, auto: bool, res: Result<Vec<Found>, String> },
     Details { key: String, mode: Mode, res: Result<Release, String> },
+    Extras { key: String, id: String, mode: Mode, mb: Option<Release> },
+    /// handed on to MusicBrainz: its answer comes later
+    Nothing,
     Thumb { id: String, img: Option<egui::ColorImage> },
-    /// how many booklet pages the Cover Art Archive has for a release
-    Index { id: String, pages: u32 },
+    /// how many booklet pages the Cover Art Archive has for a release, and which other parts
+    Index { id: String, pages: u32, parts: u8 },
     Pics { id: String, pics: Pics },
 }
 
@@ -137,9 +195,13 @@ pub struct Dialog {
     use_cover: bool,
     use_back: bool,
     use_booklet: bool,
+    use_spine: bool,
+    use_media: bool,
     use_format: bool,
     /// waiting for the pictures to come down before applying
     pics_wait: bool,
+    /// MusicBrainz is being asked for the back cover and booklet
+    extras_wait: bool,
     /// a suggestion: pick this release when the search comes back
     pub want: Option<String>,
 }
@@ -153,6 +215,8 @@ struct Opts {
     cover: bool,
     back: bool,
     booklet: bool,
+    spine: bool,
+    media: bool,
     format: bool,
 }
 
@@ -161,6 +225,8 @@ struct After {
     release_id: String,
     cover: Option<Vec<u8>>,
     back: Option<Vec<u8>>,
+    spine: Option<(Vec<u8>, bool)>,
+    media: Option<Vec<u8>>,
     booklet: Vec<(String, Vec<u8>)>,
     fmt: Option<u8>,
     /// what meta_checked says afterwards
@@ -190,11 +256,14 @@ impl OldSong {
 
 /// How to put an album back as it was before online details were used.
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 struct Undo {
     songs: Vec<OldSong>,
     /// None: left alone; Some: changed, with a copy of what was there before
     cover: Option<Was<PathBuf>>,
     back: Option<Was<PathBuf>>,
+    spine: Option<Was<PathBuf>>,
+    media: Option<Was<PathBuf>>,
     /// booklet pages added
     pages: Vec<String>,
     /// what it came on before, if that was changed
@@ -218,6 +287,8 @@ impl Undo {
         }
         self.cover = self.cover.or(later.cover);
         self.back = self.back.or(later.back);
+        self.spine = self.spine.or(later.spine);
+        self.media = self.media.or(later.media);
         self.pages.extend(later.pages);
         self.fmt = self.fmt.or(later.fmt);
         self
@@ -288,11 +359,17 @@ pub struct Lookup {
     thumbs: HashMap<String, Option<TextureHandle>>,
     /// release id -> booklet pages the Cover Art Archive has
     pages: HashMap<String, u32>,
+    /// release id -> which of the spine and the disc the Cover Art Archive has
+    parts: HashMap<String, u8>,
     /// a lookup by itself is on its way
     auto_busy: bool,
     auto_next: f64,
     /// filling in by itself, waiting for the pictures: (album key, release, what to use)
     auto_wait: Option<(String, Release, Opts)>,
+    /// the album filling in by itself last started on
+    auto_key: String,
+    /// filling in by itself, waiting for MusicBrainz's back cover and first year: (album key, release)
+    auto_extras: Option<(String, Release)>,
     /// albums to fill in from their suggestion, asked for in the "Found online" list
     queue: VecDeque<String>,
     /// albums filled in by itself since Vibes started
@@ -473,6 +550,10 @@ fn details(id: &str, get: &mut dyn FnMut(&str) -> Result<serde_json::Value, Stri
         // unknown counts as there: asking costs little
         front: caa["front"].as_bool().unwrap_or(true),
         back: caa["back"].as_bool().unwrap_or(false),
+        cover_url: String::new(),
+        upc: v["barcode"].as_str().unwrap_or("").to_string(),
+        mb: String::new(),
+        asked_mb: true,
     })
 }
 
@@ -500,25 +581,174 @@ fn caa_index(id: &str) -> Vec<(Vec<String>, String)> {
         .unwrap_or_default()
 }
 
-fn booklet_urls(id: &str) -> Vec<String> {
-    caa_index(id).into_iter().filter(|(t, _)| t.iter().any(|x| x == "Booklet")).map(|(_, u)| u).take(MAX_PAGES).collect()
+fn booklet_urls(index: &[(Vec<String>, String)]) -> Vec<String> {
+    index.iter().filter(|(t, _)| t.iter().any(|x| x == "Booklet")).map(|(_, u)| u.clone()).take(MAX_PAGES).collect()
+}
+
+fn has(t: &[String], what: &str) -> bool {
+    t.iter().any(|x| x == what)
+}
+
+/// The spine: a picture of it alone, else a tray card scanned with its ends (true).
+fn spine_url(index: &[(Vec<String>, String)]) -> Option<(String, bool)> {
+    let alone = index.iter().find(|(t, _)| has(t, "Spine") && !has(t, "Back") && !has(t, "Front"));
+    let tray = || index.iter().find(|(t, _)| has(t, "Spine") && has(t, "Back"));
+    alone.map(|(_, u)| (u.clone(), false)).or_else(|| tray().map(|(_, u)| (u.clone(), true)))
+}
+
+/// The disc, tape or record label.
+fn media_url(index: &[(Vec<String>, String)]) -> Option<String> {
+    index.iter().find(|(t, _)| has(t, "Medium")).map(|(_, u)| u.clone())
+}
+
+/// Which of the spine and the disc the Cover Art Archive has.
+fn parts_of(index: &[(Vec<String>, String)]) -> u8 {
+    let mut p = 0;
+    if spine_url(index).is_some() {
+        p |= case_art::ART_SPINE;
+    }
+    if media_url(index).is_some() {
+        p |= case_art::ART_MEDIA;
+    }
+    p
+}
+
+const DZ: &str = "https://api.deezer.com/";
+
+/// A Deezer answer; Deezer says what went wrong inside an answer of its own.
+fn dz_get(url: &str) -> Result<serde_json::Value, String> {
+    let v = net::get_json_fast(url)?;
+    match v.get("error") {
+        Some(e) => Err(e["message"].as_str().unwrap_or("Deezer said no").to_string()),
+        None => Ok(v),
+    }
+}
+
+/// A song or album name without "(2004 Remaster)", " - Remastered 2011" and the like.
+fn clean_name(s: &str) -> String {
+    let words = ["remaster", "mono version", "stereo version"];
+    let mut t = s.trim().to_string();
+    loop {
+        let lower = t.to_lowercase();
+        let cut = if lower.ends_with(')') || lower.ends_with(']') {
+            let open = if lower.ends_with(')') { '(' } else { '[' };
+            lower.rfind(open).filter(|&i| i > 0 && words.iter().any(|w| lower[i..].contains(w)))
+        } else {
+            lower.rfind(" - ").filter(|&i| words.iter().any(|w| lower[i..].contains(w)))
+        };
+        match cut {
+            Some(i) => t = t[..i].trim_end().to_string(),
+            None => return t,
+        }
+    }
+}
+
+fn found_of_dz(v: &serde_json::Value, name: &str, artist: &str) -> Option<Found> {
+    let title = v["title"].as_str().unwrap_or("").to_string();
+    let who = v["artist"]["name"].as_str().unwrap_or("").to_string();
+    let kind = match v["record_type"].as_str().unwrap_or("") {
+        "compile" => "Compilation",
+        "ep" => "EP",
+        "single" => "Single",
+        _ => "Album",
+    };
+    let score = match (same_title(name, &title), artist.trim().is_empty() || same_artist(artist, &who)) {
+        (true, true) => 100,
+        (true, false) => 70,
+        _ => 50,
+    };
+    Some(Found { id: format!("dz:{}", v["id"].as_u64()?), title, artist: who, tracks: v["nb_tracks"].as_u64().unwrap_or(0) as u32, formats: kind.into(), score, ..Default::default() })
+}
+
+/// Searches Deezer: artist and album first, then the album alone, then all the words.
+fn dz_search(name: &str, artist: &str) -> Result<Vec<Found>, String> {
+    let q = |s: &str| s.replace('"', " ");
+    let base = base_title(name);
+    let mut tries = vec![];
+    if !artist.trim().is_empty() {
+        tries.push(format!("artist:\"{}\" album:\"{}\"", q(artist), q(name)));
+        if base != name.trim() {
+            tries.push(format!("artist:\"{}\" album:\"{}\"", q(artist), q(base)));
+        }
+    }
+    tries.push(format!("{} {}", q(base), q(artist)).trim().to_string());
+    let mut last = Ok(vec![]);
+    for t in tries {
+        last = dz_get(&format!("{DZ}search/album?q={}&limit=25", net::enc(&t))).map(|v| v["data"].as_array().map_or(vec![], |a| a.iter().filter_map(|x| found_of_dz(x, name, artist)).collect::<Vec<_>>()));
+        if last.as_ref().is_ok_and(|l: &Vec<Found>| !l.is_empty()) {
+            break;
+        }
+    }
+    // the surest first, otherwise as Deezer ranks them
+    last.map(|mut l| {
+        l.sort_by_key(|f| std::cmp::Reverse(f.score));
+        l
+    })
+}
+
+/// A Deezer album with its songs.
+fn dz_details(id: &str) -> Result<Release, String> {
+    let n = net::enc(id.trim_start_matches("dz:"));
+    let a = dz_get(&format!("{DZ}album/{n}"))?;
+    let t = dz_get(&format!("{DZ}album/{n}/tracks?limit=500"))?;
+    let songs: Vec<Song> = t["data"]
+        .as_array()
+        .map(|l| {
+            l.iter()
+                .enumerate()
+                .map(|(k, s)| Song { disc: s["disk_number"].as_u64().unwrap_or(1) as u32, track: s["track_position"].as_u64().map_or(k as u32 + 1, |p| p as u32), title: clean_name(s["title"].as_str().unwrap_or("")) })
+                .collect()
+        })
+        .unwrap_or_default();
+    let discs = songs.iter().map(|s| s.disc).max().unwrap_or(1).max(1);
+    let mut found = found_of_dz(&a, "", "").ok_or("unexpected answer")?;
+    found.title = clean_name(&found.title);
+    found.year = year_of(a["release_date"].as_str().unwrap_or(""));
+    found.tracks = (songs.len() as u32).max(found.tracks);
+    let cover_url = a["cover_xl"].as_str().or(a["cover_big"].as_str()).unwrap_or("").to_string();
+    Ok(Release { found, songs, discs, fmt: None, first_year: 0, front: !cover_url.is_empty(), back: false, cover_url, upc: a["upc"].as_str().unwrap_or("").to_string(), mb: String::new(), asked_mb: false })
+}
+
+/// The MusicBrainz edition of a Deezer album: the one with its barcode, else one of the same
+/// name with as many songs.
+fn mb_extras(upc: &str, name: &str, artist: &str, tracks: u32, get: &mut dyn FnMut(&str) -> Result<serde_json::Value, String>) -> Option<Release> {
+    let digits: String = upc.chars().filter(|c| c.is_ascii_digit()).collect();
+    if !digits.is_empty() {
+        // a barcode can be written with or without a leading 0
+        let short = digits.trim_start_matches('0');
+        let q = format!("barcode:{short} OR barcode:0{short} OR barcode:00{short}");
+        if let Ok(v) = get(&format!("{MB}?query={}&fmt=json&limit=5", net::enc(&q))) {
+            if let Some(f) = v["releases"].as_array().and_then(|a| a.iter().filter_map(found_of).next()) {
+                return details(&f.id, get).ok();
+            }
+        }
+    }
+    let list = search(name, artist, get).ok()?;
+    let f = pick_sure(&list, name, artist, tracks).filter(|f| f.tracks == tracks)?;
+    details(&f.id, get).ok()
 }
 
 fn fetch_pics(w: &PicsWant) -> Pics {
-    let id = net::enc(&w.id);
-    let urls = if w.booklet { booklet_urls(&w.id) } else { vec![] };
+    let id = net::enc(&w.caa);
+    let has_caa = !w.caa.is_empty();
+    let index = if has_caa && (w.booklet || w.spine || w.media) { caa_index(&w.caa) } else { vec![] };
+    let urls = if w.booklet { booklet_urls(&index) } else { vec![] };
+    let spine_at = if w.spine { spine_url(&index) } else { None };
+    let media_at = if w.media { media_url(&index) } else { None };
     std::thread::scope(|s| {
         let front = s.spawn(|| {
             if !w.front {
                 return None;
             }
-            caa(&format!("release/{id}/front-1200")).or_else(|| caa(&format!("release/{id}/front"))).or_else(|| {
+            // Deezer's big cover first: it answers at once
+            let dz = (!w.front_url.is_empty()).then(|| net::get_pic(&w.front_url).ok().filter(|b| b.len() > 100)).flatten();
+            dz.or_else(|| has_caa.then(|| caa(&format!("release/{id}/front-1200")).or_else(|| caa(&format!("release/{id}/front")))).flatten()).or_else(|| {
                 // no front for this edition: the album's usual one
                 (!w.group.is_empty()).then(|| caa(&format!("release-group/{}/front-1200", net::enc(&w.group)))).flatten()
             })
         });
-        let back = s.spawn(|| if w.back { caa(&format!("release/{id}/back-1200")).or_else(|| caa(&format!("release/{id}/back"))) } else { None });
-        let booklet = if w.booklet {
+        let back = s.spawn(|| if w.back && has_caa { caa(&format!("release/{id}/back-1200")).or_else(|| caa(&format!("release/{id}/back"))) } else { None });
+        let booklet = if !urls.is_empty() {
             let got: Vec<_> = urls.iter().map(|u| s.spawn(move || net::get_pic(u).ok().filter(|b| b.len() > 100))).collect();
             urls.iter()
                 .zip(got)
@@ -531,7 +761,9 @@ fn fetch_pics(w: &PicsWant) -> Pics {
         } else {
             vec![]
         };
-        Pics { front: front.join().ok().flatten(), back: back.join().ok().flatten(), booklet }
+        let spine = s.spawn(|| spine_at.as_ref().and_then(|(u, tray)| net::get_pic(u).ok().filter(|b| b.len() > 100).map(|b| (b, *tray))));
+        let media = s.spawn(|| media_at.as_ref().and_then(|u| net::get_pic(u).ok().filter(|b| b.len() > 100)));
+        Pics { front: front.join().ok().flatten(), back: back.join().ok().flatten(), spine: spine.join().ok().flatten(), media: media.join().ok().flatten(), booklet }
     })
 }
 
@@ -634,8 +866,9 @@ impl Lookup {
                 };
                 for job in jrx {
                     let reply = match job {
-                        Job::Search { key, seq, name, artist, auto } => Reply::Search { key, seq, auto, res: search(&name, &artist, &mut get) },
+                        Job::Search { key, seq, name, artist, auto, .. } => Reply::Search { key, seq, auto, res: search(&name, &artist, &mut get) },
                         Job::Details { key, id, mode } => Reply::Details { key, mode, res: details(&id, &mut get) },
+                        Job::Extras { key, id, upc, name, artist, tracks, mode } => Reply::Extras { key, id, mode, mb: mb_extras(&upc, &name, &artist, tracks, &mut get) },
                     };
                     let _ = r1.send(reply);
                     c1.request_repaint();
@@ -650,7 +883,7 @@ impl Lookup {
                 .spawn(move || {
                     loop {
                         let Ok(id) = q.lock().map_err(|_| ()).and_then(|q| q.recv().map_err(|_| ())) else { return };
-                        let img = caa(&format!("release/{}/front-250", net::enc(&id))).and_then(|b| image::load_from_memory(&b).ok()).map(|i| {
+                        let img = net::get_pic(&thumb_url(&id)).ok().filter(|b| b.len() > 100).and_then(|b| image::load_from_memory(&b).ok()).map(|i| {
                             let i = i.resize_to_fill(120, 120, image::imageops::FilterType::Triangle).to_rgba8();
                             egui::ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], i.as_raw())
                         });
@@ -666,10 +899,32 @@ impl Lookup {
         self.rx = Some(rrx);
     }
 
+    /// Deezer answers at once, so its jobs each get a helper of their own; MusicBrainz is asked
+    /// one thing at a time, at its pace.
     fn send(&mut self, ctx: &egui::Context, job: Job) {
         self.start(ctx);
-        if let Some(t) = &self.jobs {
-            let _ = t.send(job);
+        match job {
+            Job::Search { key, seq, name, artist, auto, mb: false } => {
+                let mb = self.jobs.clone();
+                self.spawn(ctx, move || match dz_search(&name, &artist) {
+                    // nothing on Deezer: MusicBrainz may have it
+                    Ok(l) if !l.is_empty() => Reply::Search { key, seq, auto, res: Ok(l) },
+                    // nothing on Deezer, or Deezer can't be reached: MusicBrainz may have it
+                    res => match mb {
+                        Some(t) => {
+                            let _ = t.send(Job::Search { key, seq, name, artist, auto, mb: true });
+                            Reply::Nothing
+                        }
+                        None => Reply::Search { key, seq, auto, res },
+                    },
+                });
+            }
+            Job::Details { key, id, mode } if is_dz(&id) => self.spawn(ctx, move || Reply::Details { key, mode, res: dz_details(&id) }),
+            job => {
+                if let Some(t) = &self.jobs {
+                    let _ = t.send(job);
+                }
+            }
         }
     }
 
@@ -701,7 +956,10 @@ impl Lookup {
         if !self.pages.contains_key(id) {
             self.pages.insert(id.to_string(), 0);
             let id = id.to_string();
-            self.spawn(ctx, move || Reply::Index { pages: booklet_urls(&id).len() as u32, id });
+            self.spawn(ctx, move || {
+                let index = caa_index(&id);
+                Reply::Index { pages: booklet_urls(&index).len() as u32, parts: parts_of(&index), id }
+            });
         }
     }
 }
@@ -727,10 +985,41 @@ impl App {
     fn query_names(&self, ai: usize) -> (String, String) {
         let a = &self.albums[ai];
         let untagged = a.tracks.first().is_some_and(|&t| self.tracks[t].album.is_empty());
+        // an untagged album is shown by an "Unknown Artist", which is no name to search for
+        let no_artist = a.artist.trim().is_empty() || (untagged && a.artist == "Unknown Artist");
         match split_folder(&a.name) {
-            Some(n) if untagged && a.artist.trim().is_empty() => n,
+            Some(n) if untagged && no_artist => n,
+            _ if no_artist => (a.name.clone(), String::new()),
             _ => (a.name.clone(), a.artist.clone()),
         }
+    }
+
+    /// What filling in by itself is doing, in words, for the spinner's tip.
+    pub(super) fn lookup_busy_line(&self) -> Option<String> {
+        if !self.lookup_working() {
+            return None;
+        }
+        let name = |k: &str| self.albums.iter().find(|a| a.key == k).map(|a| format!("{} by {}", a.name, a.artist));
+        let l = &self.lookup;
+        let now = if let Some((k, _)) = &l.auto_extras {
+            name(k).map(|n| format!("asking MusicBrainz for the back cover of {n}"))
+        } else if let Some((k, _, _)) = &l.auto_wait {
+            name(k).map(|n| format!("getting the pictures for {n}"))
+        } else if let Some((_, a)) = &l.saving {
+            name(&a.old_key).map(|n| format!("saving the details of {n}"))
+        } else if l.auto_busy {
+            name(&l.auto_key).map(|n| format!("looking up {n}"))
+        } else {
+            None
+        };
+        let done = match l.filled {
+            0 => String::new(),
+            n => format!(" ({n} album{} done so far)", if n == 1 { "" } else { "s" }),
+        };
+        Some(match now {
+            Some(n) => format!("Filling in missing album details{done}: {n}"),
+            None => format!("Filling in missing album details found online{done}"),
+        })
     }
 
     /// Opens the "which album is this?" window for an album and searches for it.
@@ -762,9 +1051,12 @@ impl App {
             use_booklet: true,
             use_format: true,
             pics_wait: false,
+            extras_wait: false,
+            use_spine: true,
+            use_media: true,
             want,
         });
-        self.lookup.send(ctx, Job::Search { key, seq: 1, name, artist, auto: false });
+        self.lookup.send(ctx, Job::Search { key, seq: 1, name, artist, auto: false, mb: false });
     }
 
     /// Albums with a suggestion waiting.
@@ -774,7 +1066,7 @@ impl App {
 
     /// Filling in by itself is busy right now.
     pub(super) fn lookup_working(&self) -> bool {
-        self.lookup.auto_busy || self.lookup.auto_wait.is_some() || (self.lookup.saving.is_some() && self.lookup.dialog.is_none())
+        self.lookup.auto_busy || self.lookup.auto_wait.is_some() || self.lookup.auto_extras.is_some() || (self.lookup.saving.is_some() && self.lookup.dialog.is_none())
     }
 
     /// Every frame: answers from the helpers, finished saves, and the next album to look up by itself.
@@ -808,7 +1100,7 @@ impl App {
         if l.saving.is_some() {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
-        if l.auto_busy || l.auto_wait.is_some() || l.saving.is_some() || l.reverting.is_some() {
+        if l.auto_busy || l.auto_wait.is_some() || l.auto_extras.is_some() || l.saving.is_some() || l.reverting.is_some() {
             // the helpers wake it when they answer
             return;
         }
@@ -825,6 +1117,7 @@ impl App {
         while let Some(key) = self.lookup.queue.pop_front() {
             if let Some(id) = self.cfg.meta_found.get(&key).cloned() {
                 self.lookup.auto_busy = true;
+                self.lookup.auto_key = key.clone();
                 self.lookup.send(ctx, Job::Details { key, id, mode: Mode::Fill });
                 return;
             }
@@ -839,6 +1132,7 @@ impl App {
                 let key = self.albums[ai].key.clone();
                 let id = self.cfg.meta_found[&key].clone();
                 self.lookup.auto_busy = true;
+                self.lookup.auto_key = key.clone();
                 self.lookup.send(ctx, Job::Details { key, id, mode: Mode::Fill });
                 return;
             }
@@ -850,8 +1144,9 @@ impl App {
         });
         if let Some(ai) = next {
             let (name, artist) = self.query_names(ai);
-            let job = Job::Search { key: self.albums[ai].key.clone(), seq: 0, name, artist, auto: true };
+            let job = Job::Search { key: self.albums[ai].key.clone(), seq: 0, name, artist, auto: true, mb: false };
             self.lookup.auto_busy = true;
+            self.lookup.auto_key = self.albums[ai].key.clone();
             self.lookup.send(ctx, job);
             return;
         }
@@ -865,6 +1160,7 @@ impl App {
                 let key = self.albums[ai].key.clone();
                 let id = self.cfg.mb_release[&key].clone();
                 self.lookup.auto_busy = true;
+                self.lookup.auto_key = key.clone();
                 self.lookup.send(ctx, Job::Details { key, id, mode: Mode::Fill });
                 return;
             }
@@ -920,6 +1216,9 @@ impl App {
                         return;
                     }
                 };
+                if std::env::var("VIBES_LOOKUP_LOG").is_ok() {
+                    eprintln!("searched {name:?} by {artist:?} ({songs} songs): {:?}", list.iter().take(5).map(|f| format!("{} / {} / {} songs / {}", f.title, f.artist, f.tracks, f.score)).collect::<Vec<_>>());
+                }
                 match pick_sure(&list, &name, &artist, songs) {
                     Some(f) => {
                         let mode = if self.cfg.meta_auto == 2 { Mode::Fill } else { Mode::Suggest };
@@ -934,6 +1233,7 @@ impl App {
             Reply::Details { key, mode: Mode::Dialog, res } => {
                 let ai = self.albums.iter().position(|a| a.key == key);
                 let (has_back, has_booklet) = ai.map_or((false, false), |ai| (self.has_art(ai, case_art::ART_BACK), self.has_booklet(ai)));
+                let (has_spine, has_media) = ai.map_or((false, false), |ai| (self.has_art(ai, case_art::ART_SPINE), self.has_art(ai, case_art::ART_MEDIA)));
                 let Some(d) = self.lookup.dialog.as_mut().filter(|d| d.key == key) else { return };
                 match res {
                     Ok(rel) if Some(&rel.found.id) == d.picked.as_ref() => {
@@ -941,7 +1241,15 @@ impl App {
                         // what you made yourself is kept unless you ask
                         d.use_back = !has_back;
                         d.use_booklet = !has_booklet;
+                        d.use_spine = !has_spine;
+                        d.use_media = !has_media;
+                        // a Deezer album: its back cover and booklet are looked for on MusicBrainz meanwhile
+                        let extras = (is_dz(&rel.found.id) && !rel.asked_mb).then(|| Job::Extras { key: key.clone(), id: rel.found.id.clone(), upc: rel.upc.clone(), name: d.name.clone(), artist: d.artist.clone(), tracks: rel.found.tracks, mode: Mode::Dialog });
+                        d.extras_wait = extras.is_some();
                         d.release = Some(rel);
+                        if let Some(job) = extras {
+                            self.lookup.send(ctx, job);
+                        }
                     }
                     Ok(_) => {}
                     Err(e) => {
@@ -954,8 +1262,8 @@ impl App {
                 self.lookup.auto_busy = false;
                 let rel = match res {
                     Ok(r) => r,
-                    // the release is gone from MusicBrainz
-                    Err(e) if e.contains("404") => {
+                    // the album is gone from MusicBrainz or Deezer
+                    Err(e) if e.contains("404") || e.to_lowercase().contains("no data") => {
                         self.cfg.meta_found.remove(&key);
                         let c = if self.cfg.mb_release.contains_key(&key) { CHECK_FILLED } else { CHECK_UNSURE };
                         self.cfg.meta_checked.insert(key, c);
@@ -977,40 +1285,54 @@ impl App {
                     self.cfg.meta_checked.insert(key, CHECK_FOUND);
                     return;
                 }
-                // fill in only what is missing; song names only from an edition with as many songs
+                // a Deezer album: MusicBrainz is asked (in the background, it is slow) for its back
+                // cover and first year, when those are missing
                 let a = &self.albums[ai];
                 let exact = rel.found.tracks as usize == a.tracks.len();
-                let untagged = a.tracks.first().is_some_and(|&t| self.tracks[t].album.is_empty());
-                let o = Opts {
-                    album: untagged,
-                    year: a.tracks.iter().all(|&t| self.tracks[t].year == 0),
-                    titles: untagged && exact && self.cfg.meta_titles,
-                    cover: rel.front && self.no_cover(ai),
-                    // a back from another edition would list other songs
-                    back: rel.back && exact && !self.has_art(ai, case_art::ART_BACK),
-                    booklet: false,
-                    format: !self.cfg.case_format.contains_key(&key),
-                };
-                if o.cover || o.back {
-                    let w = PicsWant { id: rel.found.id.clone(), group: rel.found.group.clone(), front: o.cover, back: o.back, booklet: false };
-                    self.lookup.auto_wait = Some((key, rel, o));
-                    self.lookup.pics(ctx, w);
-                } else {
-                    self.apply_release(ai, &rel, o, Pics::default(), CHECK_FILLED);
+                let no_year = a.tracks.iter().all(|&t| self.tracks[t].year == 0);
+                if is_dz(&rel.found.id) && !rel.asked_mb && (no_year || (exact && !self.has_art(ai, case_art::ART_BACK))) {
+                    let (name, artist) = self.query_names(ai);
+                    let job = Job::Extras { key: key.clone(), id: rel.found.id.clone(), upc: rel.upc.clone(), name, artist, tracks: rel.found.tracks, mode: Mode::Fill };
+                    self.lookup.auto_extras = Some((key, rel));
+                    self.lookup.send(ctx, job);
+                    return;
+                }
+                self.fill_release(ctx, ai, rel);
+            }
+            Reply::Extras { key, id, mode: Mode::Fill, mb } => {
+                let Some((k, rel)) = self.lookup.auto_extras.take_if(|(k, r)| *k == key && r.found.id == id) else { return };
+                if let Some(ai) = self.albums.iter().position(|a| a.key == k) {
+                    self.fill_release(ctx, ai, rel.with_mb(mb));
                 }
             }
+            Reply::Extras { key, id, mb, .. } => {
+                let caa = {
+                    let Some(d) = self.lookup.dialog.as_mut().filter(|d| d.key == key) else { return };
+                    let Some(rel) = d.release.take_if(|r| r.found.id == id) else { return };
+                    d.extras_wait = false;
+                    let rel = rel.with_mb(mb);
+                    let caa = rel.caa().to_string();
+                    d.release = Some(rel);
+                    caa
+                };
+                if !caa.is_empty() {
+                    self.lookup.want_pages(ctx, &caa);
+                }
+            }
+            Reply::Nothing => {}
             Reply::Thumb { id, img } => {
                 let t = img.map(|i| ctx.load_texture(format!("mb-{id}"), i, TextureOptions::LINEAR));
                 self.lookup.thumbs.insert(id, t);
             }
-            Reply::Index { id, pages } => {
-                self.lookup.pages.insert(id, pages);
+            Reply::Index { id, pages, parts } => {
+                self.lookup.pages.insert(id.clone(), pages);
+                self.lookup.parts.insert(id, parts);
             }
             Reply::Pics { id, pics } => {
                 if let Some((key, rel, o)) = self.lookup.auto_wait.take_if(|(_, r, _)| r.found.id == id) {
                     match self.albums.iter().position(|a| a.key == key) {
                         Some(ai) => {
-                            let o = Opts { cover: pics.front.is_some(), back: pics.back.is_some(), ..o };
+                            let o = Opts { cover: pics.front.is_some(), back: pics.back.is_some(), spine: pics.spine.is_some(), media: pics.media.is_some(), ..o };
                             self.apply_release(ai, &rel, o, pics, CHECK_FILLED);
                         }
                         None => {
@@ -1024,6 +1346,37 @@ impl App {
         }
     }
 
+    /// Fills in what an album is missing from a release found for it by itself; song names only
+    /// from an edition with as many songs.
+    fn fill_release(&mut self, ctx: &egui::Context, ai: usize, rel: Release) {
+        let key = self.albums[ai].key.clone();
+        {
+                let a = &self.albums[ai];
+                let exact = rel.found.tracks as usize == a.tracks.len();
+                let untagged = a.tracks.first().is_some_and(|&t| self.tracks[t].album.is_empty());
+                let o = Opts {
+                    album: untagged,
+                    year: a.tracks.iter().all(|&t| self.tracks[t].year == 0),
+                    titles: untagged && exact && self.cfg.meta_titles,
+                    cover: rel.front && self.no_cover(ai),
+                    // a back from another edition would list other songs
+                    back: rel.back && exact && !self.has_art(ai, case_art::ART_BACK),
+                    booklet: false,
+                    // whether it has these is only known once asked; from the same edition only
+                    spine: exact && !rel.caa().is_empty() && !self.has_art(ai, case_art::ART_SPINE),
+                    media: exact && !rel.caa().is_empty() && !self.has_art(ai, case_art::ART_MEDIA),
+                    format: !self.cfg.case_format.contains_key(&key),
+                };
+                if o.cover || o.back || o.spine || o.media {
+                    let w = PicsWant { id: rel.found.id.clone(), front_url: rel.cover_url.clone(), caa: rel.caa().to_string(), group: rel.found.group.clone(), front: o.cover, back: o.back, booklet: false, spine: o.spine, media: o.media };
+                    self.lookup.auto_wait = Some((key, rel, o));
+                    self.lookup.pics(ctx, w);
+                } else {
+                    self.apply_release(ai, &rel, o, Pics::default(), CHECK_FILLED);
+                }
+        }
+    }
+
     fn lookup_pick(&mut self, ctx: &egui::Context, id: String) {
         let Some(d) = self.lookup.dialog.as_mut() else { return };
         if d.picked.as_ref() == Some(&id) {
@@ -1033,7 +1386,10 @@ impl App {
         d.release = None;
         d.loading = true;
         let key = d.key.clone();
-        self.lookup.want_pages(ctx, &id);
+        d.extras_wait = false;
+        if !is_dz(&id) {
+            self.lookup.want_pages(ctx, &id);
+        }
         self.lookup.send(ctx, Job::Details { key, id, mode: Mode::Dialog });
     }
 
@@ -1049,6 +1405,8 @@ impl App {
             cover: d.use_cover && pics.front.is_some(),
             back: d.use_back && pics.back.is_some(),
             booklet: d.use_booklet && !pics.booklet.is_empty(),
+            spine: d.use_spine && pics.spine.is_some(),
+            media: d.use_media && pics.media.is_some(),
             format: d.use_format,
         };
         let key = d.key.clone();
@@ -1099,6 +1457,8 @@ impl App {
             release_id: rel.found.id.clone(),
             cover: pics.front.filter(|_| o.cover),
             back: pics.back.filter(|_| o.back),
+            spine: pics.spine.filter(|_| o.spine),
+            media: pics.media.filter(|_| o.media),
             booklet: if o.booklet { pics.booklet } else { vec![] },
             fmt: if o.format { rel.fmt } else { None },
             checked,
@@ -1147,6 +1507,18 @@ impl App {
                 errors.push(format!("Back cover: {e}"));
             }
         }
+        if let (Some((b, tray)), Some(ai)) = (&after.spine, ai) {
+            undo.spine = Some(Was { was: case_art::art_path(&new_key, case_art::ART_SPINE).filter(|_| self.has_art(ai, case_art::ART_SPINE)).and_then(|p| keep_copy(&p, "spine.png")) });
+            if let Err(e) = self.save_part_picture(ai, case_art::ART_SPINE, b, *tray) {
+                errors.push(format!("Spine: {e}"));
+            }
+        }
+        if let (Some(b), Some(ai)) = (&after.media, ai) {
+            undo.media = Some(Was { was: case_art::art_path(&new_key, case_art::ART_MEDIA).filter(|_| self.has_art(ai, case_art::ART_MEDIA)).and_then(|p| keep_copy(&p, "media.png")) });
+            if let Err(e) = self.save_part_picture(ai, case_art::ART_MEDIA, b, false) {
+                errors.push(format!("Disc: {e}"));
+            }
+        }
         if let (false, Some(ai)) = (after.booklet.is_empty(), ai) {
             match self.add_booklet_bytes(ai, after.booklet) {
                 Ok(n) => {
@@ -1156,7 +1528,7 @@ impl App {
                 Err(e) => errors.push(format!("Booklet: {e}")),
             }
         }
-        if !undo.songs.is_empty() || undo.cover.is_some() || undo.back.is_some() || !undo.pages.is_empty() || undo.fmt.is_some() {
+        if !undo.songs.is_empty() || undo.cover.is_some() || undo.back.is_some() || undo.spine.is_some() || undo.media.is_some() || !undo.pages.is_empty() || undo.fmt.is_some() {
             let (old_key, nk) = (after.old_key.clone(), new_key.clone());
             with_undo(
                 move |m| {
@@ -1192,10 +1564,11 @@ impl App {
         let Some(a) = self.albums.first() else { return };
         let songs: Vec<Song> = a.tracks.iter().enumerate().map(|(i, &t)| Song { disc: 1, track: i as u32 + 1, title: self.tracks[t].title.to_uppercase() }).collect();
         let found = Found { id: "fake".into(), title: "Made Up Album".into(), artist: "Made Up Artist".into(), year: 1977, tracks: songs.len() as u32, ..Default::default() };
-        let rel = Release { found, songs, discs: 1, fmt: Some(media::VINYL), first_year: 1977, front: true, back: true };
+        let fmt = if std::env::var("VIBES_FAKE_FMT").is_ok_and(|v| v == "cd") { media::CD } else { media::VINYL };
+        let rel = Release { found, songs, discs: 1, fmt: Some(fmt), first_year: 1977, front: true, back: true, asked_mb: true, ..Default::default() };
         let bytes = std::fs::read(pic).ok();
-        let pics = Pics { front: bytes.clone(), back: bytes, booklet: vec![] };
-        let o = Opts { album: true, year: true, titles: true, cover: true, back: true, booklet: false, format: true };
+        let pics = Pics { front: bytes.clone(), back: bytes.clone(), spine: bytes.clone().map(|b| (b, true)), media: bytes, ..Default::default() };
+        let o = Opts { album: true, year: true, titles: true, cover: true, back: true, spine: true, media: true, format: true, ..Default::default() };
         self.apply_release(0, &rel, o, pics, CHECK_USED);
     }
 
@@ -1278,9 +1651,20 @@ impl App {
             }
             if c.was.is_some() {
                 *self.cfg.case_art.entry(key.clone()).or_default() |= case_art::ART_BACK;
-                if self.lib.ocr.is_none() {
-                    self.start_ocr(&key);
+                self.queue_ocr(&key);
+            }
+        }
+        for (c, part) in [(&undo.spine, case_art::ART_SPINE), (&undo.media, case_art::ART_MEDIA)] {
+            let Some(c) = c else { continue };
+            put_back(&c.was, &|k| case_art::art_path(k, part));
+            for k in &keys {
+                self.lib.art_tex.remove(&(k.clone(), part));
+                if let Some(m) = self.cfg.case_art.get_mut(k) {
+                    *m &= !part;
                 }
+            }
+            if c.was.is_some() {
+                *self.cfg.case_art.entry(key.clone()).or_default() |= part;
             }
         }
         if !undo.pages.is_empty() {
@@ -1328,6 +1712,8 @@ impl App {
         let Some(ai) = self.albums.iter().position(|a| a.key == d.key) else { return };
         let ours: Vec<String> = self.albums[ai].tracks.iter().map(|&t| self.tracks[t].title.clone()).collect();
         let (has_back, has_booklet) = (self.has_art(ai, case_art::ART_BACK), self.has_booklet(ai));
+        let (has_spine, has_media) = (self.has_art(ai, case_art::ART_SPINE), self.has_art(ai, case_art::ART_MEDIA));
+        let own_fmt = self.fmt_of(ai);
         let (mut close, mut search, mut pick, mut apply) = (false, false, None, false);
         let busy = self.lookup.saving.is_some();
         let frame = theme::dialog_frame(18);
@@ -1335,6 +1721,7 @@ impl App {
         let height = (ctx.content_rect().height() - 120.0).clamp(240.0, 520.0);
         let thumbs = &self.lookup.thumbs;
         let pages = &self.lookup.pages;
+        let parts = &self.lookup.parts;
         let modal = egui::Modal::new(egui::Id::new("album_lookup")).frame(frame).backdrop_color(Color32::from_black_alpha(120)).show(ctx, |ui| {
             ui.set_width(width);
             ui.horizontal(|ui| {
@@ -1345,7 +1732,7 @@ impl App {
                     }
                 });
             });
-            ui.label(egui::RichText::new("Searches MusicBrainz, the free music database. The best match is picked; pick another if it isn't the one.").color(dim()));
+            ui.label(egui::RichText::new("Searches Deezer's music catalogue; back covers and booklets come from MusicBrainz. The best match is picked; pick another if it isn't the one.").color(dim()));
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label("Album");
@@ -1450,7 +1837,23 @@ impl App {
                     if rel.back {
                         ui.checkbox(&mut d.use_back, if has_back { "Back cover (instead of yours)" } else { "Back cover" });
                     }
-                    let n = pages.get(&rel.found.id).copied().unwrap_or(0);
+                    if d.extras_wait {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(egui::RichText::new("Looking for its back cover, spine, disc and booklet on MusicBrainz...").color(dim())).on_hover_text("MusicBrainz can be slow. The details above can be used already");
+                        });
+                    }
+                    let found = parts.get(rel.caa()).copied().unwrap_or(0);
+                    // a record's label, a disc's print: as it will come on
+                    let fmt_now = rel.fmt.filter(|_| d.use_format).unwrap_or(own_fmt);
+                    if found & case_art::ART_SPINE != 0 {
+                        ui.checkbox(&mut d.use_spine, if has_spine { "Spine (instead of yours)" } else { "Spine" });
+                    }
+                    if found & case_art::ART_MEDIA != 0 {
+                        let what = case_art::part_label(case_art::ART_MEDIA, fmt_now);
+                        ui.checkbox(&mut d.use_media, if has_media { format!("{what} (instead of yours)") } else { what.to_string() });
+                    }
+                    let n = pages.get(rel.caa()).copied().unwrap_or(0);
                     if n > 0 {
                         let s = if n == 1 { "" } else { "s" };
                         ui.checkbox(&mut d.use_booklet, if has_booklet { format!("Booklet: {n} page{s} (after yours)") } else { format!("Booklet: {n} page{s}") });
@@ -1486,7 +1889,8 @@ impl App {
         if modal.should_close() {
             close = true;
         }
-        let pages_n = d.release.as_ref().and_then(|r| self.lookup.pages.get(&r.found.id)).copied().unwrap_or(0);
+        let pages_n = d.release.as_ref().and_then(|r| self.lookup.pages.get(r.caa())).copied().unwrap_or(0);
+        let parts_n = d.release.as_ref().and_then(|r| self.lookup.parts.get(r.caa())).copied().unwrap_or(0);
         // the song names choice is kept for next time, and for filling in by itself
         if d.release.is_some() {
             self.cfg.meta_titles = d.use_titles;
@@ -1501,7 +1905,7 @@ impl App {
                 d.picked = None;
                 d.release = None;
                 d.loading = false;
-                let job = Job::Search { key: d.key.clone(), seq: d.seq, name: d.name.clone(), artist: d.artist.clone(), auto: false };
+                let job = Job::Search { key: d.key.clone(), seq: d.seq, name: d.name.clone(), artist: d.artist.clone(), auto: false, mb: false };
                 self.lookup.send(ctx, job);
             }
         }
@@ -1511,11 +1915,11 @@ impl App {
         if apply {
             let want = self.lookup.dialog.as_ref().and_then(|d| {
                 let r = d.release.as_ref()?;
-                let w = PicsWant { id: r.found.id.clone(), group: r.found.group.clone(), front: d.use_cover && r.front, back: d.use_back && r.back, booklet: d.use_booklet && pages_n > 0 };
+                let w = PicsWant { id: r.found.id.clone(), front_url: r.cover_url.clone(), caa: r.caa().to_string(), group: r.found.group.clone(), front: d.use_cover && r.front, back: d.use_back && r.back, booklet: d.use_booklet && pages_n > 0, spine: d.use_spine && parts_n & case_art::ART_SPINE != 0, media: d.use_media && parts_n & case_art::ART_MEDIA != 0 };
                 Some(w)
             });
             match want {
-                Some(w) if w.front || w.back || w.booklet => {
+                Some(w) if w.front || w.back || w.booklet || w.spine || w.media => {
                     if let Some(d) = self.lookup.dialog.as_mut() {
                         d.pics_wait = true;
                     }
@@ -1551,7 +1955,7 @@ impl App {
                     }
                 });
             });
-            ui.label(egui::RichText::new("MusicBrainz details for albums that were missing some. Use fills in only what is missing; Look at it shows everything that would change.").color(dim()));
+            ui.label(egui::RichText::new("Details found online for albums that were missing some. Use fills in only what is missing; Look at it shows everything that would change.").color(dim()));
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if glass_button(ui, "Use all", true).on_hover_text("Fill in what is missing for every album here").clicked() {
@@ -1565,7 +1969,7 @@ impl App {
             egui::ScrollArea::vertical().id_salt("found_rows").max_height(height).auto_shrink([false, true]).show(ui, |ui| {
                 for &ai in &list {
                     let a = &self.albums[ai];
-                    let queued = self.lookup.queue.contains(&a.key) || self.lookup.auto_wait.as_ref().is_some_and(|(k, _, _)| *k == a.key);
+                    let queued = self.lookup.queue.contains(&a.key) || self.lookup.auto_wait.as_ref().is_some_and(|(k, _, _)| *k == a.key) || self.lookup.auto_extras.as_ref().is_some_and(|(k, _)| *k == a.key);
                     let id = &self.cfg.meta_found[&a.key];
                     ui.horizontal(|ui| {
                         let (r, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
@@ -1686,6 +2090,20 @@ mod tests {
         assert_eq!(split_folder("Fleetwood Mac - Rumours (1977)"), Some(("Rumours".into(), "Fleetwood Mac".into())));
         assert_eq!(split_folder("Pyramid - 2005 - Pyramid [CBR.320]"), Some(("Pyramid".into(), "Pyramid".into())));
         assert_eq!(split_folder("Rumours"), None);
+        let v = |t: &[&str], u: &str| (t.iter().map(|s| s.to_string()).collect::<Vec<_>>(), u.to_string());
+        let tray = [v(&["Front"], "f"), v(&["Back", "Spine"], "bs"), v(&["Medium"], "m1"), v(&["Medium"], "m2"), v(&["Booklet"], "b1")];
+        assert_eq!(spine_url(&tray), Some(("bs".to_string(), true)));
+        assert_eq!(media_url(&tray), Some("m1".to_string()));
+        assert_eq!(parts_of(&tray), case_art::ART_SPINE | case_art::ART_MEDIA);
+        assert_eq!(booklet_urls(&tray), vec!["b1".to_string()]);
+        let alone = [v(&["Back", "Spine"], "bs"), v(&["Spine"], "s")];
+        assert_eq!(spine_url(&alone), Some(("s".to_string(), false)));
+        assert_eq!(parts_of(&[v(&["Front"], "f")]), 0);
+        assert_eq!(clean_name("Dreams (2004 Remaster)"), "Dreams");
+        assert_eq!(clean_name("Starman - 2012 Remaster"), "Starman");
+        assert_eq!(clean_name("Rumours (Super Deluxe)"), "Rumours (Super Deluxe)");
+        assert_eq!(clean_name("Help! (Remastered 2009) [Mono Version]"), "Help!");
+        assert_eq!(thumb_url("dz:6237061"), "https://api.deezer.com/album/6237061/image?size=medium");
         assert!(!same_title("Abbey Road", "Let It Be"));
         assert!(same_artist("Bob Marley", "Bob Marley & The Wailers"));
         assert!(same_artist("The Who", "Who"));
