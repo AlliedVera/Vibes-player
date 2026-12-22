@@ -85,7 +85,7 @@ fn art_dir() -> Option<PathBuf> {
     crate::data::data_dir().map(|d| d.join("Case Art"))
 }
 
-fn art_path(key: &str, part: u8) -> Option<PathBuf> {
+pub(crate) fn art_path(key: &str, part: u8) -> Option<PathBuf> {
     let mut h: u64 = 1469598103934665603;
     for b in key.bytes() {
         h = (h ^ b as u64).wrapping_mul(1099511628211);
@@ -329,6 +329,7 @@ impl App {
         take(&mut self.cfg.mb_release, old, new);
         take(&mut self.cfg.meta_found, old, new);
         take(&mut self.cfg.meta_checked, old, new);
+        crate::lookup::rekey_undo(old, new);
         take(&mut self.cfg.heard, old, new);
         if self.cfg.case_back_list.iter().any(|k| k == old) && !self.cfg.case_back_list.iter().any(|k| k == new) {
             self.cfg.case_back_list.retain(|k| k != old);
@@ -582,6 +583,29 @@ impl App {
             }
             Err(e) => ed.msg = format!("Couldn't save: {e}"),
         }
+    }
+
+    /// A back picture found online, cut to the shape of this album's back (a CD's tray card loses
+    /// its folded ends) and kept as if put in by hand; its song names are then read.
+    pub(super) fn save_back_picture(&mut self, ai: usize, bytes: &[u8]) -> Result<(), String> {
+        let key = self.albums[ai].key.clone();
+        let fmt = self.fmt_of(ai);
+        let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?.to_rgba8();
+        let c = fit(img.width() as f32, img.height() as f32, aspect(ART_BACK, fmt));
+        let piece = image::imageops::crop_imm(&img, c.left().max(0.0) as u32, c.top().max(0.0) as u32, c.width().max(1.0) as u32, c.height().max(1.0) as u32).to_image();
+        let (w, h) = out_size(ART_BACK, fmt);
+        let out = image::imageops::resize(&piece, w, h, image::imageops::FilterType::Triangle);
+        let path = art_path(&key, ART_BACK).ok_or("No place to save pictures")?;
+        if let Some(d) = path.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        crate::data::save_png_safely(&out, &path)?;
+        *self.cfg.case_art.entry(key.clone()).or_default() |= ART_BACK;
+        self.lib.art_tex.remove(&(key.clone(), ART_BACK));
+        if self.lib.ocr.is_none() {
+            self.start_ocr(&key);
+        }
+        Ok(())
     }
 
     /// Turns the saved picture of this part upside down, in place.

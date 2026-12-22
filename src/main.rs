@@ -166,6 +166,8 @@ struct Config {
     stats_kind: u8,
     /// albums with missing details: 0 left alone, 1 looked up and suggested, 2 filled in by itself (lookup::AUTO_MODES)
     meta_auto: u8,
+    /// details found online may change song names and numbers (off: only the album's own details)
+    meta_titles: bool,
     /// album key -> looked up by itself already: 1 nothing sure found, 2 found, 3 details used
     meta_checked: HashMap<String, u8>,
     /// album key -> the MusicBrainz release suggested for it
@@ -214,7 +216,7 @@ impl Default for Config {
                 folders.push(Source { path: m, enabled: true });
             }
         }
-        Self { folders, volume: 0.8, on_top: false, show_list: true, mosaic: false, listen_all: true, repeat: 0, shuffle: 0, resume: None, last_album: String::new(), view: 0, last_full: 0, normal_size: [345.0, 525.0], mini_size: [250.0, 250.0], balance: false, balance_target: None, eq_on: true, lib_mode: 0, lib_sort: 0, lib_desc: false, lib_rows: false, lib_zoom: 1.0, lib_format: 0, lib_mix: false, tray: false, lib_size: [1180.0, 780.0], setlist_open: false, playlists: vec![], playlist: 0, case_art: HashMap::new(), case_spots: HashMap::new(), case_back_list: vec![], case_gen: HashMap::new(), case_format: HashMap::new(), booklets: HashMap::new(), plays: HashMap::new(), played_secs: 0.0, listen_since: 0, stats_top: 5, stats_kind: 0, meta_auto: 1, meta_checked: HashMap::new(), meta_found: HashMap::new(), mb_release: HashMap::new(), update_check: true, update_last: 0, eq_default: [0.0; 12], eq_tracks: HashMap::new(), eq_albums: HashMap::new(), eq2_default: eq::Curve::default(), eq2_tracks: HashMap::new(), eq2_albums: HashMap::new(), eq2_stations: HashMap::new(), tidy_folder: tidy::DEFAULT_FOLDER.into(), tidy_file: tidy::DEFAULT_FILE.into(), heard: HashMap::new(), dust_since: 0, theme: theme::GLASS, accent: 0, accent_own: [84, 156, 240], pixel_covers: true, vis: false, vis_style: 0, vis_auto: 0, radio: Default::default() }
+        Self { folders, volume: 0.8, on_top: false, show_list: true, mosaic: false, listen_all: true, repeat: 0, shuffle: 0, resume: None, last_album: String::new(), view: 0, last_full: 0, normal_size: [345.0, 525.0], mini_size: [250.0, 250.0], balance: false, balance_target: None, eq_on: true, lib_mode: 0, lib_sort: 0, lib_desc: false, lib_rows: false, lib_zoom: 1.0, lib_format: 0, lib_mix: false, tray: false, lib_size: [1180.0, 780.0], setlist_open: false, playlists: vec![], playlist: 0, case_art: HashMap::new(), case_spots: HashMap::new(), case_back_list: vec![], case_gen: HashMap::new(), case_format: HashMap::new(), booklets: HashMap::new(), plays: HashMap::new(), played_secs: 0.0, listen_since: 0, stats_top: 5, stats_kind: 0, meta_auto: 1, meta_titles: false, meta_checked: HashMap::new(), meta_found: HashMap::new(), mb_release: HashMap::new(), update_check: true, update_last: 0, eq_default: [0.0; 12], eq_tracks: HashMap::new(), eq_albums: HashMap::new(), eq2_default: eq::Curve::default(), eq2_tracks: HashMap::new(), eq2_albums: HashMap::new(), eq2_stations: HashMap::new(), tidy_folder: tidy::DEFAULT_FOLDER.into(), tidy_file: tidy::DEFAULT_FILE.into(), heard: HashMap::new(), dust_since: 0, theme: theme::GLASS, accent: 0, accent_own: [84, 156, 240], pixel_covers: true, vis: false, vis_style: 0, vis_auto: 0, radio: Default::default() }
     }
 }
 
@@ -1821,7 +1823,7 @@ impl App {
         if busy {
             self.idle_since = now;
         }
-        if self.cfg.view >= 2 || self.show_settings || self.editor.is_some() || self.lookup.dialog.is_some() || !self.audio.has_track() {
+        if self.cfg.view >= 2 || self.show_settings || self.editor.is_some() || self.lookup.is_open() || !self.audio.has_track() {
             return;
         }
         let Some(key) = self.queue.get(self.qi).map(album_key) else { return };
@@ -2181,6 +2183,8 @@ impl App {
                     for (i, m) in lookup::AUTO_MODES.iter().enumerate() {
                         ui.radio_value(&mut self.cfg.meta_auto, i as u8, *m).on_hover_text(lookup::AUTO_TIPS[i]);
                     }
+                    ui.checkbox(&mut self.cfg.meta_titles, "Change song names")
+                        .on_hover_text("Song names and numbers are taken from MusicBrainz too, but only for songs that are clearly the same song. Off: only the album name, artist, year and pictures are used");
                     ui.add_space(8.0);
                     let tip = "Listens to the songs one by one in the background. Off: only the one playing. Each song is done once and kept in the data folder";
                     if ui.checkbox(&mut self.cfg.listen_all, "Find the tempo and key of every song").on_hover_text(tip).changed() {
@@ -3388,6 +3392,18 @@ impl App {
             }
             // VIBES_EQ=1: the equaliser
             self.eq_open |= std::env::var("VIBES_EQ").is_ok();
+            // VIBES_META_AUTO=n: albums with missing details are left alone, suggested, or filled
+            // in (lookup::AUTO_MODES); it runs even while taking a screenshot
+            if let Some(n) = std::env::var("VIBES_META_AUTO").ok().and_then(|v| v.parse::<u8>().ok()) {
+                self.cfg.meta_auto = n.min(2);
+            }
+            self.lookup_fake();
+            // VIBES_UNDO_LOOKUP=1: puts the first album that had online details used back as it was
+            if std::env::var("VIBES_UNDO_LOOKUP").is_ok() {
+                if let Some(ai) = (0..self.albums.len()).find(|&ai| lookup::has_undo(&self.albums[ai].key)) {
+                    self.undo_lookup(ai);
+                }
+            }
             // VIBES_AUTO=n: the visualiser changes by itself (visual::EVERY)
             if let Some(n) = std::env::var("VIBES_AUTO").ok().and_then(|v| v.parse().ok()) {
                 self.cfg.vis_auto = n;

@@ -51,6 +51,21 @@ pub fn get_json(url: &str) -> Result<serde_json::Value, String> {
     serde_json::from_slice(&body).map_err(|e| format!("unexpected answer: {e}"))
 }
 
+/// A MusicBrainz answer: given up on sooner than a download, asked again once if it is busy.
+pub fn get_json_mb(url: &str) -> Result<serde_json::Value, String> {
+    let mut c = curl(15);
+    c.args(["--connect-timeout", "8", "--retry", "2", "--retry-delay", "1"]).arg("--url").arg(url);
+    let body = run(c)?;
+    serde_json::from_slice(&body).map_err(|e| format!("unexpected answer: {e}"))
+}
+
+/// A picture (or the Cover Art Archive's list of them). A missing one answers at once.
+pub fn get_pic(url: &str) -> Result<Vec<u8>, String> {
+    let mut c = curl(25);
+    c.args(["--connect-timeout", "8", "--retry", "1", "--retry-delay", "1", "--max-filesize", "40000000"]).arg("--url").arg(url);
+    run(c)
+}
+
 /// The body of a page that should answer soon, asked for by the plain name of the app only.
 pub fn get_quick(url: &str) -> Result<Vec<u8>, String> {
     let mut c = curl(12);

@@ -643,6 +643,7 @@ pub fn write_folder_cover(dir: &Path, data: &[u8], mime: &MimeType) -> std::io::
 mod tests {
     use super::*;
 
+
     #[test]
     fn disc_numbers_in_names() {
         assert_eq!(strip_disc("Thriller (Disc 2)"), ("Thriller".into(), Some(2)));

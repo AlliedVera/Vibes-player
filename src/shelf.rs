@@ -127,10 +127,11 @@ pub enum MenuAct {
     Format(u8),
     Analyse,
     Lookup,
+    UndoLookup,
     SendToIpod,
 }
 
-fn album_menu(ui: &mut Ui, fmt: u8) -> Option<MenuAct> {
+fn album_menu(ui: &mut Ui, fmt: u8, key: &str) -> Option<MenuAct> {
     let mut act = None;
     ui.set_min_width(170.0);
     for (label, a) in [("Open case", MenuAct::Open), ("Play album", MenuAct::Play), ("Add to playlist", MenuAct::AddToSetlist)] {
@@ -159,6 +160,10 @@ fn album_menu(ui: &mut Ui, fmt: u8) -> Option<MenuAct> {
     }
     if ui.button("Find album details online...").on_hover_text("Search MusicBrainz for its name, year, song names and cover").clicked() {
         act = Some(MenuAct::Lookup);
+        ui.close();
+    }
+    if crate::lookup::has_undo(key) && ui.button("Undo online details").on_hover_text("Puts back the album's names, year, song names and numbers, and pictures as they were before details from MusicBrainz were used").clicked() {
+        act = Some(MenuAct::UndoLookup);
         ui.close();
     }
     if crate::ipod::plugged_in() && ui.button("Send to iPod...").on_hover_text("Shows what would be sent before anything is").clicked() {
@@ -1611,6 +1616,7 @@ impl App {
                 self.analyse(ctx, paths);
             }
             MenuAct::Lookup => self.open_lookup(ctx, ai),
+            MenuAct::UndoLookup => self.undo_lookup(ai),
             MenuAct::SendToIpod => self.send_album_to_ipod(ai),
         }
     }
@@ -1824,10 +1830,15 @@ impl App {
                         self.updater.install(ctx);
                     }
                 }
-                if found > 0 && glass_button(ui, &format!("Found online ({found})"), false).on_hover_text("Details found for albums that were missing some: look at them one by one").clicked() {
-                    if let Some(ai) = self.suggested_album() {
-                        self.open_lookup(ctx, ai);
-                    }
+                if found > 0 && glass_button(ui, &format!("Found online ({found})"), false).on_hover_text("Details found for albums that were missing some: see them all, and use them").clicked() {
+                    self.lookup.list = true;
+                }
+                if self.lookup_working() {
+                    let tip = match self.lookup.filled {
+                        0 => "Filling in missing album details from MusicBrainz".to_string(),
+                        n => format!("Filling in missing album details from MusicBrainz: {n} album{} done so far", if n == 1 { "" } else { "s" }),
+                    };
+                    ui.spinner().on_hover_text(tip);
                 }
                 if glass_button(ui, &list_l, self.cfg.setlist_open).on_hover_text("Show / hide the playlist").clicked() {
                     self.cfg.setlist_open = !self.cfg.setlist_open;
@@ -2174,7 +2185,7 @@ impl App {
                                 drag_start = Some(ai);
                             }
                             resp.context_menu(|ui| {
-                                if let Some(a) = album_menu(ui, VINYL) {
+                                if let Some(a) = album_menu(ui, VINYL, &self.albums[ai].key) {
                                     menu = Some((ai, a, r));
                                 }
                             });
@@ -2226,7 +2237,7 @@ impl App {
                                 drag_start = Some(ai);
                             }
                             resp.context_menu(|ui| {
-                                if let Some(a) = album_menu(ui, look.fmt) {
+                                if let Some(a) = album_menu(ui, look.fmt, &self.albums[ai].key) {
                                     menu = Some((ai, a, r));
                                 }
                             });
@@ -2578,7 +2589,7 @@ impl App {
             }
         }
         let mut act = None;
-        case_resp.context_menu(|ui| act = album_menu(ui, fmt));
+        case_resp.context_menu(|ui| act = album_menu(ui, fmt, &self.albums[ai].key));
         if let Some(a) = act {
             self.album_menu_act(ctx, ai, a, r, 0.0);
         }

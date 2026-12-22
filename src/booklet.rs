@@ -36,16 +36,24 @@ impl App {
 
     /// Copies pages (pictures, or PDFs) in after the ones the album already has.
     pub(super) fn add_booklet_pages(&mut self, ai: usize, files: &[PathBuf]) -> Result<usize, String> {
+        let mut pages = vec![];
+        for f in files {
+            let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            if KINDS.contains(&ext.as_str()) {
+                pages.push((ext, std::fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?));
+            }
+        }
+        self.add_booklet_bytes(ai, pages)
+    }
+
+    /// Pages as (file type, bytes), kept after the ones the album already has.
+    pub(super) fn add_booklet_bytes(&mut self, ai: usize, pages: Vec<(String, Vec<u8>)>) -> Result<usize, String> {
         let d = dir().ok_or("No data folder")?;
         std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
         let key = self.albums[ai].key.clone();
         let stem = format!("{:016x}", crate::gen_art::seed(&key));
         let mut added = 0;
-        for f in files {
-            let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-            if !KINDS.contains(&ext.as_str()) {
-                continue;
-            }
+        for (ext, bytes) in pages {
             let list = self.cfg.booklets.entry(key.clone()).or_default();
             // a name not used before, even after pages were removed
             let mut k = list.len();
@@ -56,7 +64,6 @@ impl App {
                 }
                 k += 1;
             };
-            let bytes = std::fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?;
             crate::data::write_safely(&d.join(&name), &bytes).map_err(|e| e.to_string())?;
             list.push(name);
             added += 1;
