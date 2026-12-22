@@ -487,6 +487,7 @@ impl App {
             ui.add_space(6.0);
             ui.label(egui::RichText::new(&self.backup.msg).color(accent_bright()));
         }
+        self.ipod_section(ui);
     }
 }
 

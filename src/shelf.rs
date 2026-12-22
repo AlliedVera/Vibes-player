@@ -127,6 +127,7 @@ pub enum MenuAct {
     Format(u8),
     Analyse,
     Lookup,
+    SendToIpod,
 }
 
 fn album_menu(ui: &mut Ui, fmt: u8) -> Option<MenuAct> {
@@ -158,6 +159,10 @@ fn album_menu(ui: &mut Ui, fmt: u8) -> Option<MenuAct> {
     }
     if ui.button("Find album details online...").on_hover_text("Search MusicBrainz for its name, year, song names and cover").clicked() {
         act = Some(MenuAct::Lookup);
+        ui.close();
+    }
+    if crate::ipod::plugged_in() && ui.button("Send to iPod...").on_hover_text("Shows what would be sent before anything is").clicked() {
+        act = Some(MenuAct::SendToIpod);
         ui.close();
     }
     act
@@ -1606,6 +1611,7 @@ impl App {
                 self.analyse(ctx, paths);
             }
             MenuAct::Lookup => self.open_lookup(ctx, ai),
+            MenuAct::SendToIpod => self.send_album_to_ipod(ai),
         }
     }
 

@@ -3,6 +3,8 @@
 mod analysis;
 mod audio;
 mod backup;
+mod ipod;
+mod ipod_db;
 mod booklet;
 mod case_skin;
 mod stats;
@@ -472,6 +474,7 @@ struct App {
     scan: Option<ScanJob>,
     show_settings: bool,
     backup: backup::Backup,
+    ipod: ipod::IpodState,
     data_ui: data::DataUi,
     tray: Option<tray::Tray>,
     /// the play and skip keys of the keyboard, and Windows' own player
@@ -595,6 +598,7 @@ impl App {
             scan: None,
             show_settings: false,
             backup: backup::Backup::default(),
+            ipod: ipod::IpodState::default(),
             data_ui: Default::default(),
             tray: None,
             keys: None,
@@ -3339,6 +3343,7 @@ impl App {
     /// VIBES_LIB_MODE picks its view, VIBES_SETLIST=1 opens the setlist. VIBES_SHOT=file.png saves a picture of the window after
     /// VIBES_SHOT_DELAY seconds (VIBES_SHOT_OPEN=1 opens the first album first), then quits.
     fn dev_hooks(&mut self, ctx: &egui::Context) {
+        self.ipod_dev();
         let first = !ctx.data(|d| d.get_temp::<bool>(egui::Id::new("dev_started")).unwrap_or(false));
         if first {
             ctx.data_mut(|d| d.insert_temp(egui::Id::new("dev_started"), true));
@@ -3612,6 +3617,7 @@ impl eframe::App for App {
         self.poll_scan(ctx);
         self.watch_folders(ctx);
         self.poll_backup(ctx);
+        self.poll_ipod(ctx);
         self.tick_tray(ctx);
         self.tick_keys(ctx);
         // here, not where things are drawn: the radio also tunes while the window is minimised

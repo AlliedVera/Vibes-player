@@ -39,6 +39,7 @@ Vibes plays the music files you already have. There is no account, just your alb
 - **Several music folders**: add as many as you like and turn each one on or off.
 - **Click the songs on a scanned case back**: Vibes reads the song titles printed on a back picture, and you click them where they are printed to play.
 - **Backups**: export your settings and case art (or everything, songs included) to one file, and import it on another computer.
+- **iPod**: copy the songs and playlists off an iPod Classic (or another iPod iTunes looks after), and send albums, playlists or the whole library onto it.
 - **Media keys** (Windows): the play, pause and skip keys on your keyboard or headset, and the player Windows shows with its volume, work with your music and the radio.
 - **Menu bar or tray icon**: play, pause and skip from the macOS menu bar or the Windows system tray.
 
@@ -232,6 +233,17 @@ To put Vibes in the menu bar (macOS) or the system tray (Windows), turn it on in
 
 Your music is only changed when you save something in the tag and artwork editor.
 
+### iPod
+
+Plug in an iPod Classic, or another iPod that iTunes looks after, and open **Options > Data**.
+
+- **Copy songs from the iPod** copies the songs that aren't in your library yet into folders by artist and album, and can bring the iPod's playlists too.
+- **Send to the iPod** sends the whole library or a playlist. To send one album, right-click it in the library and pick **Send to iPod**. Songs already on the iPod are skipped. Vibes shows what it will do before it does it.
+- The iPod plays MP3, AAC, Apple Lossless, WAV and AIFF. FLAC, Ogg and other files can't be sent.
+- Vibes adds songs to the iPod's music list the way iTunes does, including the checksum newer iPods check. A copy of the old list is kept in the data folder, under `iPod backups`.
+- Eject the iPod before unplugging it. If iTunes syncs it later, iTunes may take the songs Vibes added off again.
+- Songs sent from Vibes have no cover on the iPod yet.
+
 ## Build it yourself
 
 You need [Rust](https://rustup.rs). On Windows you also need the Visual Studio C++ build tools.
@@ -248,6 +260,6 @@ To make the portable exe and the installer, also install [Inno Setup 6](https://
 
 While developing, set the environment variable `VIBES_PROFILE=test` to keep your real settings separate. You can also pass music folders on the command line: `vibes.exe D:\Music E:\More`.
 
-A few more variables help with testing: `VIBES_DEMO=1` loads the demo library, `VIBES_VIEW=3` starts in the library, `VIBES_LIB_MODE=0|1|2` picks shelf, spines or stacks, `VIBES_LIB_SORT=0|1|2|3` picks the sort, `VIBES_TRAY=1` turns on the tray icon, `VIBES_EXPORT=file.zip` (with `VIBES_EXPORT_SONGS=1`) and `VIBES_IMPORT=file.zip VIBES_IMPORT_DEST=folder` run a backup or import, `VIBES_LIB_DESC=1` reverses it, `VIBES_LIB_ROWS=1` turns on a row per letter, `VIBES_SETLIST=1` opens the setlist, and `VIBES_ART_SRC=picture` opens the case artwork editor on the first album (add `VIBES_ART_SAVE=1` to save all three parts). `VIBES_SHOT=shot.png` saves a picture of the window after `VIBES_SHOT_DELAY` seconds (4 by default) and quits.
+A few more variables help with testing: `VIBES_DEMO=1` loads the demo library, `VIBES_VIEW=3` starts in the library, `VIBES_LIB_MODE=0|1|2` picks shelf, spines or stacks, `VIBES_LIB_SORT=0|1|2|3` picks the sort, `VIBES_TRAY=1` turns on the tray icon, `VIBES_EXPORT=file.zip` (with `VIBES_EXPORT_SONGS=1`) and `VIBES_IMPORT=file.zip VIBES_IMPORT_DEST=folder` run a backup or import, `VIBES_LIB_DESC=1` reverses it, `VIBES_LIB_ROWS=1` turns on a row per letter, `VIBES_SETLIST=1` opens the setlist, `VIBES_IPOD=folder` treats a folder as a plugged-in iPod and `VIBES_IPOD_DO=copy|send-all|send-album=n|send-list=n` (with `plan:` in front, only shows the plan) tries the iPod part, and `VIBES_ART_SRC=picture` opens the case artwork editor on the first album (add `VIBES_ART_SAVE=1` to save all three parts). `VIBES_SHOT=shot.png` saves a picture of the window after `VIBES_SHOT_DELAY` seconds (4 by default) and quits.
 
 Made with [egui](https://github.com/emilk/egui), [rodio](https://github.com/RustAudio/rodio), [Symphonia](https://github.com/pdeljanov/Symphonia), [lofty](https://github.com/Serial-ATA/lofty-rs) and [filmcraft-ac3](https://crates.io/crates/filmcraft-ac3).
