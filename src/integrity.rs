@@ -192,13 +192,26 @@ impl FileCheck {
         }
     }
 
+    /// Written in the background: the data folder may be on the network.
     fn save(&self) {
-        if let (Some(p), Ok(b)) = (store(), serde_json::to_vec(&self.results)) {
-            if let Some(d) = p.parent() {
-                let _ = std::fs::create_dir_all(d);
+        let Some(p) = store() else { return };
+        let results = self.results.clone();
+        static LATEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let me = LATEST.fetch_add(1, Ordering::SeqCst) + 1;
+        std::thread::spawn(move || {
+            // one at a time, and a newer list waiting makes this one needless
+            static ONE: Mutex<()> = Mutex::new(());
+            let _one = ONE.lock();
+            if LATEST.load(Ordering::SeqCst) != me {
+                return;
             }
-            let _ = data::write_safely(&p, &b);
-        }
+            if let Ok(b) = serde_json::to_vec(&results) {
+                if let Some(d) = p.parent() {
+                    let _ = std::fs::create_dir_all(d);
+                }
+                let _ = data::write_safely(&p, &b);
+            }
+        });
     }
 
 }

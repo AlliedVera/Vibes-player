@@ -34,6 +34,9 @@ pub struct Track {
     pub secs: u32,
     pub mtime: u64,
     pub size: u64,
+    /// album_artist was taken from the album's other songs, not read from this file
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub filled_aa: bool,
 }
 
 pub struct Album {
@@ -99,6 +102,7 @@ pub fn cue_tracks(file: &Path, sheet: &crate::cue::Sheet) -> Vec<Track> {
                 secs: (end - s.start).max(0.0).round() as u32,
                 mtime: base.mtime,
                 size: base.size,
+                filled_aa: false,
             }
         })
         .collect()
@@ -405,6 +409,45 @@ fn find_folder_image(dir: &Path) -> Option<PathBuf> {
     named.map(|(_, p)| p).or(any)
 }
 
+/// Songs of one album in one folder where only some have an album artist (often a song or two
+/// tagged by hand): the rest take it too, so the album isn't split in two. Only here in Vibes,
+/// not in the files, and only when the ones that have it agree.
+pub fn fill_album_artists(tracks: &mut [Track]) {
+    // worked out afresh each time: the songs that gave it may have changed
+    for t in tracks.iter_mut().filter(|t| t.filled_aa) {
+        t.album_artist.clear();
+        t.filled_aa = false;
+    }
+    let mut seen: HashMap<(PathBuf, String), Option<String>> = HashMap::new();
+    for t in tracks.iter() {
+        if t.album.is_empty() {
+            continue;
+        }
+        let k = (t.path.parent().map(Path::to_path_buf).unwrap_or_default(), t.album.to_lowercase());
+        if t.album_artist.is_empty() {
+            seen.entry(k).or_insert(None);
+            continue;
+        }
+        match seen.get_mut(&k) {
+            None | Some(None) => {
+                seen.insert(k, Some(t.album_artist.clone()));
+            }
+            // they disagree: left as they are
+            Some(Some(a)) if *a != t.album_artist => {
+                seen.insert(k, Some(String::new()));
+            }
+            _ => {}
+        }
+    }
+    for t in tracks.iter_mut().filter(|t| t.album_artist.is_empty() && !t.album.is_empty()) {
+        let k = (t.path.parent().map(Path::to_path_buf).unwrap_or_default(), t.album.to_lowercase());
+        if let Some(Some(a)) = seen.get(&k).filter(|a| a.as_ref().is_some_and(|a| !a.is_empty())) {
+            t.album_artist = a.clone();
+            t.filled_aa = true;
+        }
+    }
+}
+
 /// Raw image bytes for a track: embedded picture first, then a folder image.
 pub fn cover_bytes(track: &Path) -> Option<Vec<u8>> {
     let track = &crate::cue::real_file(track);
@@ -465,6 +508,11 @@ pub struct CoverRequest  {
 pub struct CoverReply {
     pub key: String,
     pub image: Option<egui::ColorImage>,
+    /// its soft backdrop and its colour, worked out here rather than on the screen's thread
+    pub ambient: Option<egui::ColorImage>,
+    pub tint: egui::Color32,
+    /// from its front and its back picture together, when it has a back
+    pub case_tint: Option<egui::Color32>,
     /// passed over because the view had moved on: nothing is known about its cover
     pub skipped: bool,
 }
@@ -544,7 +592,7 @@ pub fn spawn_cover_worker(
                 let c = center.load(Ordering::Relaxed);
                 if c != usize::MAX && req.album.abs_diff(c) > COVER_REACH.load(Ordering::Relaxed) {
                     // user scrolled away; tell UI so it can re-request later
-                    let _ = rep_tx.send(CoverReply { key: req.key, image: None, skipped: true });
+                    let _ = rep_tx.send(CoverReply { key: req.key, image: None, ambient: None, tint: egui::Color32::GRAY, case_tint: None, skipped: true });
                     ctx.request_repaint();
                     continue;
                 }
@@ -561,7 +609,21 @@ pub fn spawn_cover_worker(
                         }
                     }
                 }
-                let _ = rep_tx.send(CoverReply { key: req.key, image, skipped: false });
+                let ambient = image.as_ref().map(crate::ambient_image);
+                let tint = image.as_ref().map_or(egui::Color32::GRAY, crate::dominant_color);
+                // a back picture put in by hand or found online counts as much as the front
+                let back = crate::case_art::art_path(&req.key, crate::case_art::ART_BACK)
+                    .filter(|p| p.is_file())
+                    .and_then(|p| image::open(p).ok())
+                    .map(|i| {
+                        let i = i.thumbnail(160, 160).to_rgba8();
+                        egui::ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], i.as_raw())
+                    });
+                let case_tint = back.as_ref().map(|b| match &image {
+                    Some(front) => crate::dominant_color_of(&[front, b]),
+                    None => crate::dominant_color_of(&[b]),
+                });
+                let _ = rep_tx.send(CoverReply { key: req.key, image, ambient, tint, case_tint, skipped: false });
                 ctx.request_repaint();
             })
             .ok();
@@ -699,6 +761,32 @@ pub fn write_folder_cover(dir: &Path, data: &[u8], mime: &MimeType) -> std::io::
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_partly_set_album_artist_joins_the_album() {
+        use super::{fill_album_artists, Track};
+        let t = |p: &str, album: &str, aa: &str| Track { path: p.into(), album: album.into(), album_artist: aa.into(), ..Default::default() };
+        let mut v = vec![
+            t("m/gold/01.m4a", "Gold", "The Temptations"),
+            t("m/gold/02.m4a", "Gold", ""),
+            t("m/gold/03.m4a", "Gold", ""),
+            // another folder with an album of the same name stays apart
+            t("m/abba/01.m4a", "Gold", ""),
+            // album artists that disagree are left alone
+            t("m/mix/01.m4a", "Mix", "A"),
+            t("m/mix/02.m4a", "Mix", "B"),
+            t("m/mix/03.m4a", "Mix", ""),
+        ];
+        fill_album_artists(&mut v);
+        assert_eq!(v[1].album_artist, "The Temptations");
+        assert!(v[2].filled_aa && !v[0].filled_aa);
+        assert_eq!(v[3].album_artist, "");
+        assert_eq!(v[6].album_artist, "");
+        // the song that gave it loses it: so do the others, next time round
+        v[0].album_artist.clear();
+        fill_album_artists(&mut v);
+        assert!(v[1].album_artist.is_empty() && !v[1].filled_aa);
+    }
+
     use super::*;
 
     #[test]

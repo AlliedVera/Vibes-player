@@ -393,6 +393,7 @@ impl App {
                     }
                 }
                 self.lib.art_tex.clear();
+                self.lib.art_loading.clear();
                 self.lib.dirty = true;
                 self.rebuild(None);
                 self.start_scan(ctx);

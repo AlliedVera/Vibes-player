@@ -379,6 +379,19 @@ pub struct Lookup {
     saving: Option<(Receiver<SaveDone>, After)>,
     /// putting an album back: the songs being written, and the rest to do after
     reverting: Option<(Receiver<SaveDone>, Undo, String)>,
+    /// pictures found online being saved in the background, and the album last sent
+    pics: Option<(Sender<PicDone>, Receiver<PicDone>)>,
+    pics_busy: usize,
+    pics_key: String,
+}
+
+/// Pictures found online, saved in the background: what got saved.
+struct PicDone {
+    key: String,
+    cover: bool,
+    parts: Vec<u8>,
+    pages: Vec<String>,
+    errors: Vec<String>,
 }
 
 impl Lookup {
@@ -1007,6 +1020,8 @@ impl App {
             name(k).map(|n| format!("getting the pictures for {n}"))
         } else if let Some((_, a)) = &l.saving {
             name(&a.old_key).map(|n| format!("saving the details of {n}"))
+        } else if l.pics_busy > 0 {
+            name(&l.pics_key).map(|n| format!("saving the pictures of {n}"))
         } else if l.auto_busy {
             name(&l.auto_key).map(|n| format!("looking up {n}"))
         } else {
@@ -1066,7 +1081,7 @@ impl App {
 
     /// Filling in by itself is busy right now.
     pub(super) fn lookup_working(&self) -> bool {
-        self.lookup.auto_busy || self.lookup.auto_wait.is_some() || self.lookup.auto_extras.is_some() || (self.lookup.saving.is_some() && self.lookup.dialog.is_none())
+        self.lookup.auto_busy || self.lookup.auto_wait.is_some() || self.lookup.auto_extras.is_some() || (self.lookup.saving.is_some() && self.lookup.dialog.is_none()) || self.lookup.pics_busy > 0
     }
 
     /// Every frame: answers from the helpers, finished saves, and the next album to look up by itself.
@@ -1078,8 +1093,16 @@ impl App {
         if let Some((rx, _)) = &self.lookup.saving {
             if let Ok(done) = rx.try_recv() {
                 let (_, after) = self.lookup.saving.take().unwrap();
-                self.lookup_saved(done, after);
+                self.lookup_saved(ctx, done, after);
             }
+        }
+        let pics: Vec<PicDone> = self.lookup.pics.as_ref().map(|(_, r)| r.try_iter().collect()).unwrap_or_default();
+        for d in pics {
+            self.lookup.pics_busy = self.lookup.pics_busy.saturating_sub(1);
+            self.pics_saved(d);
+        }
+        if self.lookup.pics_busy > 0 {
+            ctx.request_repaint_after(Duration::from_millis(200));
         }
         if let Some((rx, _, _)) = &self.lookup.reverting {
             match rx.try_recv() {
@@ -1481,66 +1504,78 @@ impl App {
 
     /// After the files are written: the library takes the new tags, then the pictures, the format
     /// and the release are kept under the album's new name.
-    fn lookup_saved(&mut self, done: SaveDone, after: After) {
+    fn lookup_saved(&mut self, ctx: &egui::Context, done: SaveDone, after: After) {
         let new_key = done.updated.first().map(album_key).unwrap_or(after.old_key.clone());
         if !done.updated.is_empty() {
             self.take_updated(&done.updated);
         }
-        let mut errors = done.errors;
+        let errors = done.errors;
         let mut undo = Undo { songs: after.old.clone(), ..Default::default() };
-        if let (Some(b), Some(path)) = (&after.cover, cover_file(&new_key)) {
-            undo.cover = Some(Was { was: keep_copy(&path, "cover.img") });
-            let ok = path.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) && std::fs::write(&path, b).is_ok();
-            if ok {
-                self.covers.remove(&new_key);
-                self.cover_seen.remove(&new_key);
-            }
-        }
         let ai = self.albums.iter().position(|a| a.key == new_key);
         if let (Some(f), Some(ai)) = (after.fmt, ai) {
             undo.fmt = Some(Was { was: self.cfg.case_format.get(&new_key).copied() });
             self.set_format(ai, f);
         }
-        if let (Some(b), Some(ai)) = (&after.back, ai) {
-            undo.back = Some(Was { was: case_art::art_path(&new_key, case_art::ART_BACK).filter(|_| self.has_art(ai, case_art::ART_BACK)).and_then(|p| keep_copy(&p, "back.png")) });
-            if let Err(e) = self.save_back_picture(ai, b) {
-                errors.push(format!("Back cover: {e}"));
+        // the pictures are cut, written as PNG and copied for undo in the background: big
+        // pictures on a data folder on the network would make the screen stutter
+        let (fmt, had) = match ai {
+            Some(ai) => (self.fmt_of(ai), [case_art::ART_BACK, case_art::ART_SPINE, case_art::ART_MEDIA].map(|p| self.has_art(ai, p))),
+            None => (0, [false; 3]),
+        };
+        let (cover, back, spine, media, booklet) = match ai {
+            Some(_) => (after.cover.clone(), after.back.clone(), after.spine.clone(), after.media.clone(), after.booklet.clone()),
+            None => (after.cover.clone(), None, None, None, vec![]),
+        };
+        let pages_now = self.cfg.booklets.get(&new_key).cloned().unwrap_or_default();
+        let (old_key, key) = (after.old_key.clone(), new_key.clone());
+        let tx = self.lookup.pics.get_or_insert_with(channel).0.clone();
+        self.lookup.pics_busy += 1;
+        self.lookup.pics_key = new_key.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let mut d = PicDone { key: key.clone(), cover: false, parts: vec![], pages: vec![], errors: vec![] };
+            if let (Some(b), Some(path)) = (&cover, cover_file(&key)) {
+                undo.cover = Some(Was { was: keep_copy(&path, "cover.img") });
+                d.cover = path.parent().is_some_and(|p| std::fs::create_dir_all(p).is_ok()) && std::fs::write(&path, b).is_ok();
             }
-        }
-        if let (Some((b, tray)), Some(ai)) = (&after.spine, ai) {
-            undo.spine = Some(Was { was: case_art::art_path(&new_key, case_art::ART_SPINE).filter(|_| self.has_art(ai, case_art::ART_SPINE)).and_then(|p| keep_copy(&p, "spine.png")) });
-            if let Err(e) = self.save_part_picture(ai, case_art::ART_SPINE, b, *tray) {
-                errors.push(format!("Spine: {e}"));
-            }
-        }
-        if let (Some(b), Some(ai)) = (&after.media, ai) {
-            undo.media = Some(Was { was: case_art::art_path(&new_key, case_art::ART_MEDIA).filter(|_| self.has_art(ai, case_art::ART_MEDIA)).and_then(|p| keep_copy(&p, "media.png")) });
-            if let Err(e) = self.save_part_picture(ai, case_art::ART_MEDIA, b, false) {
-                errors.push(format!("Disc: {e}"));
-            }
-        }
-        if let (false, Some(ai)) = (after.booklet.is_empty(), ai) {
-            match self.add_booklet_bytes(ai, after.booklet) {
-                Ok(n) => {
-                    let list = self.cfg.booklets.get(&new_key).cloned().unwrap_or_default();
-                    undo.pages = list[list.len().saturating_sub(n)..].to_vec();
+            let parts = [(case_art::ART_BACK, back.map(|b| (b, false)), had[0], "back.png", "Back cover"), (case_art::ART_SPINE, spine, had[1], "spine.png", "Spine"), (case_art::ART_MEDIA, media.map(|b| (b, false)), had[2], "media.png", "Disc")];
+            for (part, pic, had, copy, label) in parts {
+                let Some((b, tray)) = pic else { continue };
+                let was = Some(Was { was: case_art::art_path(&key, part).filter(|_| had).and_then(|p| keep_copy(&p, copy)) });
+                match part {
+                    case_art::ART_BACK => undo.back = was,
+                    case_art::ART_SPINE => undo.spine = was,
+                    _ => undo.media = was,
                 }
-                Err(e) => errors.push(format!("Booklet: {e}")),
+                match case_art::make_part_picture(&key, fmt, part, &b, tray) {
+                    Ok(()) => d.parts.push(part),
+                    Err(e) => d.errors.push(format!("{label}: {e}")),
+                }
             }
-        }
-        if !undo.songs.is_empty() || undo.cover.is_some() || undo.back.is_some() || undo.spine.is_some() || undo.media.is_some() || !undo.pages.is_empty() || undo.fmt.is_some() {
-            let (old_key, nk) = (after.old_key.clone(), new_key.clone());
-            with_undo(
-                move |m| {
-                    let before = m.remove(&old_key).or_else(|| m.remove(&nk));
-                    m.insert(nk, match before {
-                        Some(b) => b.merge(undo),
-                        None => undo,
-                    });
-                },
-                true,
-            );
-        }
+            if !booklet.is_empty() {
+                let (names, err) = crate::booklet::write_pages(&key, &pages_now, booklet);
+                undo.pages = names.clone();
+                d.pages = names;
+                if let Some(e) = err {
+                    d.errors.push(format!("Booklet: {e}"));
+                }
+            }
+            if !undo.songs.is_empty() || undo.cover.is_some() || undo.back.is_some() || undo.spine.is_some() || undo.media.is_some() || !undo.pages.is_empty() || undo.fmt.is_some() {
+                let nk = key.clone();
+                with_undo(
+                    move |m| {
+                        let before = m.remove(&old_key).or_else(|| m.remove(&nk));
+                        m.insert(nk, match before {
+                            Some(b) => b.merge(undo),
+                            None => undo,
+                        });
+                    },
+                    true,
+                );
+            }
+            let _ = tx.send(d);
+            ctx2.request_repaint();
+        });
         self.cfg.mb_release.insert(new_key.clone(), after.release_id);
         self.cfg.meta_found.remove(&after.old_key);
         self.cfg.meta_found.remove(&new_key);
@@ -1557,6 +1592,23 @@ impl App {
         }
     }
 
+    /// The pictures found online are saved: they go on the case, a back's names are read.
+    fn pics_saved(&mut self, d: PicDone) {
+        if d.cover {
+            self.covers.remove(&d.key);
+            self.cover_seen.remove(&d.key);
+        }
+        for p in d.parts {
+            self.part_picture_saved(&d.key, p);
+        }
+        if !d.pages.is_empty() {
+            self.cfg.booklets.entry(d.key.clone()).or_default().extend(d.pages);
+        }
+        self.lib.dirty = true;
+        if !d.errors.is_empty() {
+            self.status = d.errors.join("; ");
+        }
+    }
     /// For trying undo without the internet: VIBES_FAKE_RELEASE=picture uses made-up details
     /// (that picture as front and back) for the first album.
     pub(super) fn lookup_fake(&mut self) {
@@ -1576,7 +1628,7 @@ impl App {
     /// files first (in the background), then its pictures (lookup_reverted). It isn't filled in
     /// by itself again.
     pub(super) fn undo_lookup(&mut self, ai: usize) {
-        if self.lookup.reverting.is_some() || self.lookup.saving.is_some() {
+        if self.lookup.reverting.is_some() || self.lookup.saving.is_some() || self.lookup.pics_busy > 0 {
             self.status = "Wait a moment: album details are being saved".into();
             return;
         }
@@ -1643,7 +1695,7 @@ impl App {
         if let Some(c) = &undo.back {
             put_back(&c.was, &|k| case_art::art_path(k, case_art::ART_BACK));
             for k in &keys {
-                self.lib.art_tex.remove(&(k.clone(), case_art::ART_BACK));
+                self.lib.forget_art(&(k.clone(), case_art::ART_BACK));
                 if let Some(m) = self.cfg.case_art.get_mut(k) {
                     *m &= !case_art::ART_BACK;
                 }
@@ -1658,7 +1710,7 @@ impl App {
             let Some(c) = c else { continue };
             put_back(&c.was, &|k| case_art::art_path(k, part));
             for k in &keys {
-                self.lib.art_tex.remove(&(k.clone(), part));
+                self.lib.forget_art(&(k.clone(), part));
                 if let Some(m) = self.cfg.case_art.get_mut(k) {
                     *m &= !part;
                 }

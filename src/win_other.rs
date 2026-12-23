@@ -5,6 +5,12 @@ use raw_window_handle::HasWindowHandle;
 
 pub fn mark_running() {}
 
+pub fn first_of(_name: &str) -> bool {
+    true
+}
+
+pub fn let_others_come_forward() {}
+
 pub fn step_back() {}
 
 pub fn attach(_window: &impl HasWindowHandle) {}

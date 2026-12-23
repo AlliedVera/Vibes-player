@@ -98,12 +98,18 @@ pub struct Lib {
     pub drag: Option<Drag>,
     /// on-screen rect of each visible case this frame, so a closing case flies to the right spot
     slots: HashMap<usize, Rect>,
-    visible: HashSet<String>,
+    pub(super) visible: HashSet<String>,
     /// album key -> where it is on screen this frame, so the covers in sight load first
     rank: HashMap<String, f32>,
     renaming: Option<String>,
     /// loaded case pictures, by album key and part
     pub art_tex: HashMap<(String, u8), TextureHandle>,
+    /// case pictures being read in the background: which load is the latest for each
+    pub art_loading: HashMap<(String, u8), u64>,
+    pub art_jobs: u64,
+    /// case pictures that couldn't be read just now, and when
+    pub art_failed: HashMap<(String, u8), std::time::Instant>,
+    pub art_chan: Option<(std::sync::mpsc::Sender<crate::case_art::ArtMsg>, std::sync::mpsc::Receiver<crate::case_art::ArtMsg>)>,
     pub art_editor: Option<crate::case_art::ArtEditor>,
     /// text recognition running on a back picture: album key and the answer to come
     pub ocr: Option<(String, std::sync::mpsc::Receiver<Result<Vec<crate::ocr::Line>, String>>)>,
@@ -128,6 +134,19 @@ pub struct Lib {
     pub booklet_tex: HashMap<(String, usize), booklet::Page>,
     /// the folders and files of the library, shown in place of the shelves when Some
     pub explorer: Option<crate::explorer::Explorer>,
+}
+
+impl Lib {
+    /// A case picture changed on disk: it is read again when next drawn.
+    pub fn forget_art(&mut self, k: &(String, u8)) {
+        self.art_tex.remove(k);
+        self.art_loading.remove(k);
+    }
+
+    /// Where background work tells the screen a case picture is ready or has changed.
+    pub fn art_sender(&mut self) -> std::sync::mpsc::Sender<crate::case_art::ArtMsg> {
+        self.art_chan.get_or_insert_with(std::sync::mpsc::channel).0.clone()
+    }
 }
 
 /// What the right-click menu on a case asked for.
@@ -1646,6 +1665,11 @@ impl App {
         let _ = self.cover_tx.send(CoverRequest { album: ai, key, paths });
     }
 
+    /// The colour Vibes makes up a case's spine and back in: from its front and back pictures.
+    pub(super) fn case_tint(&self, ai: usize) -> Color32 {
+        self.case_tints.get(&self.albums[ai].key).copied().unwrap_or_else(|| self.album_tint(ai))
+    }
+
     pub(super) fn album_tint(&self, ai: usize) -> Color32 {
         let key = &self.albums[ai].key;
         self.tints.get(key).copied().unwrap_or_else(|| placeholder_color(key))
@@ -1673,7 +1697,7 @@ impl App {
             front: self.case_art(ctx, ai, ART_FRONT),
             spine: self.case_art(ctx, ai, ART_SPINE),
             back: self.case_art(ctx, ai, ART_BACK),
-            tint: self.album_tint(ai),
+            tint: self.case_tint(ai),
             label,
             gen_back,
             gen_spine,
@@ -1801,13 +1825,14 @@ impl App {
         let mut child = ui.new_child(egui::UiBuilder::new().id_salt("lib_content").max_rect(content));
         child.set_clip_rect(content);
         match self.cfg.lib_mode {
+            _ if self.mixes.is_some() => self.mixes_view(&mut child, ctx, content),
             _ if self.lib.explorer.is_some() => self.explorer_view(&mut child, ctx, content),
             2 => self.shelf_view(&mut child, ctx, content, 2),
             1 => self.shelf_view(&mut child, ctx, content, 1),
             _ => self.shelf_view(&mut child, ctx, content, 0),
         }
         ui.painter().rect_stroke(content, 14.0, theme::edge(), egui::StrokeKind::Inside);
-        if self.lib.order.is_empty() && !self.lib.find.is_empty() && self.lib.explorer.is_none() {
+        if self.lib.order.is_empty() && !self.lib.find.is_empty() && self.lib.explorer.is_none() && self.mixes.is_none() {
             ui.painter().text(content.center(), Align2::CENTER_CENTER, "No albums found", theme::font(16.0), dim());
         }
 
@@ -1862,7 +1887,7 @@ impl App {
         let start_w = 34.0 + sp + title_w;
         let view_w = w(ui, &[&look_l, &format!("{sort_l}      "), &show_l]) + 8.0;
         let menu_w = pill_w(ui, "View      ") + sp + 8.0;
-        let explore_w = pill_w(ui, "Explorer") + sp;
+        let explore_w = pill_w(ui, "Explorer") + pill_w(ui, "Playlists") + sp * 2.0;
         // the search box takes what is left, and at least this
         let find_w = if exploring { 0.0 } else { 130.0 };
         let room = ui.available_width() - right_w - 12.0 - find_w;
@@ -1895,6 +1920,7 @@ impl App {
                     }
                     self.lib.open = None;
                     self.lib.explorer = None;
+                    self.mixes = None;
                 }
                 let sort = glass_menu(ui, &sort_l, false).on_hover_text("How the albums are ordered");
                 egui::Popup::menu(&sort).show(|ui| {
@@ -1907,6 +1933,7 @@ impl App {
                     self.cfg.lib_format = (self.cfg.lib_format.min(3) + step) % 4;
                     self.lib.open = None;
                     self.lib.explorer = None;
+                    self.mixes = None;
                 }
                 ui.add_space(8.0);
             } else {
@@ -1930,9 +1957,13 @@ impl App {
                 ui.add_space(8.0);
             }
             if glass_button(ui, "Explorer", exploring).on_hover_text("The library's folders and files, and tidying them up").clicked() {
+                self.mixes = None;
                 self.toggle_explorer();
             }
-            if !exploring {
+            if glass_button(ui, "Playlists", self.mixes.is_some()).on_hover_text("Mixes made for you, and your own playlists").clicked() {
+                self.toggle_mixes();
+            }
+            if !exploring && self.mixes.is_none() {
                 let w = (ui.available_width() - right_w - 12.0).min(210.0);
                 if w > 90.0 {
                     self.library_search(ui, w);
@@ -2619,10 +2650,12 @@ impl App {
         let from_case = Rect::from_center_size(from.center(), vec2(from.height() * aspect, from.height()));
         let r = lerp_rect(from_case, to, mv);
         let target = if phi0 > FRAC_PI_4 { -PI } else { PI };
-        // the turn it ends on, taken the short way round from where it started
-        let end = target + spin;
-        let end = end - TAU * ((end - phi0) / TAU).round();
-        let phi = phi0 + (end - phi0) * flip;
+        // the turn it ends on, taken the short way round from where it started; a turn by hand
+        // counts at once, even while it's still flying out (it can be grabbed straight away),
+        // and is undone the short way as it goes back
+        let end = target - TAU * ((target - phi0) / TAU).round();
+        let own = if closing { (spin - TAU * (spin / TAU).round()) * flip } else { spin };
+        let phi = phi0 + (end - phi0) * flip + own;
         // how squarely the back faces us: its songs and buttons only show then
         let off = spin.rem_euclid(TAU).min(TAU - spin.rem_euclid(TAU));
         let square = ((1.0 - off / 0.3).clamp(0.0, 1.0) * (1.0 - tilt / 0.06).clamp(0.0, 1.0)) * if held { 0.0 } else { 1.0 };
@@ -2657,7 +2690,7 @@ impl App {
         let case_resp = ui.interact(r, ui.id().with("open_case"), Sense::click_and_drag());
         // the songs on the back are for playing, not for turning the case
         let songs = if at_front { None } else { self.song_area(r, ai) };
-        if t >= 1.0 && !closing {
+        if !closing {
             if let Some(o) = self.lib.open.as_mut() {
                 if case_resp.drag_started() {
                     let from = ctx.input(|i| i.pointer.press_origin());
@@ -2680,7 +2713,7 @@ impl App {
                     o.goal = ((o.spin + o.vel.clamp(-12.0, 12.0) * 0.12) / PI).round() * PI;
                 }
                 // a click on the left of its front opens it, on the right turns it back over
-                if case_resp.clicked() && at_front {
+                if case_resp.clicked() && at_front && t >= 1.0 {
                     let left = ctx.pointer_interact_pos().is_some_and(|pp| pp.x < r.center().x);
                     if left || fmt == VINYL {
                         o.media_goal = true;

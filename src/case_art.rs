@@ -85,6 +85,17 @@ fn art_dir() -> Option<PathBuf> {
     crate::data::data_dir().map(|d| d.join("Case Art"))
 }
 
+/// The longest side a case picture is shown at.
+const ART_MAX: u32 = 1400;
+
+/// From the background to the screen, about case pictures.
+pub enum ArtMsg {
+    /// a picture read for drawing (None: it couldn't be)
+    Loaded { key: String, part: u8, id: u64, img: Option<egui::ColorImage>, gone: bool },
+    /// a picture was changed on disk: read it again
+    Changed { key: String, part: u8 },
+}
+
 pub(crate) fn art_path(key: &str, part: u8) -> Option<PathBuf> {
     let mut h: u64 = 1469598103934665603;
     for b in key.bytes() {
@@ -381,7 +392,7 @@ impl App {
                         if let (Some(a), Some(b)) = (art_path(old, part), art_path(new, part)) {
                             let _ = std::fs::rename(a, b);
                         }
-                        self.lib.art_tex.remove(&(old.to_string(), part));
+                        self.lib.forget_art(&(old.to_string(), part));
                     }
                 }
                 self.cfg.case_art.insert(new.to_string(), bits);
@@ -413,7 +424,86 @@ impl App {
     }
 
     /// The saved picture for one part of an album's case, loaded on first use.
+    /// A case picture to draw. Read in the background the first time (the data folder may be on
+    /// the network, and the pictures are big), so drawing never waits: None until it's ready.
     pub(super) fn case_art(&mut self, ctx: &egui::Context, ai: usize, part: u8) -> Option<TextureId> {
+        if !self.has_art(ai, part) {
+            return None;
+        }
+        let k = (self.albums[ai].key.clone(), part);
+        if let Some(t) = self.lib.art_tex.get(&k) {
+            return Some(t.id());
+        }
+        // a couple at a time, the rest when those are done
+        if self.lib.art_loading.contains_key(&k) || self.lib.art_loading.len() >= 2 {
+            return None;
+        }
+        // couldn't be read a moment ago: again in a while
+        if self.lib.art_failed.get(&k).is_some_and(|t| t.elapsed().as_secs() < 30) {
+            return None;
+        }
+        let Some(path) = art_path(&k.0, part) else { return None };
+        self.lib.art_jobs += 1;
+        let id = self.lib.art_jobs;
+        self.lib.art_loading.insert(k.clone(), id);
+        let (tx, ctx) = (self.lib.art_sender(), ctx.clone());
+        std::thread::spawn(move || {
+            let img = image::open(&path).ok().map(|i| {
+                // no bigger than an open case is drawn
+                let i = if i.width().max(i.height()) > ART_MAX { i.resize(ART_MAX, ART_MAX, image::imageops::FilterType::Triangle) } else { i };
+                to_color_image(&i.to_rgba8())
+            });
+            // gone for good only if its folder is there and it isn't: a network drive that
+            // dropped out for a moment, or a half-written file, is tried again later
+            let gone = img.is_none() && path.parent().is_some_and(|d| d.is_dir()) && !path.exists();
+            let _ = tx.send(ArtMsg::Loaded { key: k.0, part, id, img, gone });
+            ctx.request_repaint();
+        });
+        None
+    }
+
+    /// Every frame: case pictures read in the background go on screen, a couple a frame, and ones
+    /// changed in the background are read again.
+    pub(super) fn poll_art(&mut self, ctx: &egui::Context) {
+        let Some((_, rx)) = &self.lib.art_chan else { return };
+        let msgs: Vec<ArtMsg> = rx.try_iter().take(2).collect();
+        if !msgs.is_empty() {
+            ctx.request_repaint();
+        }
+        for m in msgs {
+            match m {
+                ArtMsg::Changed { key, part } => self.lib.forget_art(&(key, part)),
+                ArtMsg::Loaded { key, part, id, img, gone } => {
+                    let k = (key, part);
+                    // it changed again while being read: the newer load counts
+                    if self.lib.art_loading.get(&k) != Some(&id) {
+                        continue;
+                    }
+                    self.lib.art_loading.remove(&k);
+                    match img {
+                        Some(img) => {
+                            let t = ctx.load_texture(format!("case-{part}-{}", k.0), img, theme::SMOOTH);
+                            self.lib.art_failed.remove(&k);
+                            self.lib.art_tex.insert(k, t);
+                        }
+                        None if !gone => {
+                            self.lib.art_failed.insert(k, std::time::Instant::now());
+                            ctx.request_repaint_after(std::time::Duration::from_secs(31));
+                        }
+                        // the file is gone: forget it rather than trying again
+                        None => {
+                            if let Some(m) = self.cfg.case_art.get_mut(&k.0) {
+                                *m &= !part;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A case picture at once, for the case art window, where it is worked on.
+    pub(super) fn case_art_now(&mut self, ctx: &egui::Context, ai: usize, part: u8) -> Option<TextureId> {
         if !self.has_art(ai, part) {
             return None;
         }
@@ -644,7 +734,10 @@ impl App {
         match crate::data::save_png_safely(&out, &path) {
             Ok(()) => {
                 *self.cfg.case_art.entry(ed.key.clone()).or_default() |= ed.part;
-                self.lib.art_tex.remove(&(ed.key.clone(), ed.part));
+                self.lib.forget_art(&(ed.key.clone(), ed.part));
+                if ed.part == ART_BACK {
+                    self.covers.remove(&ed.key);
+                }
                 if ed.part == ART_SPINE {
                     self.queue_spine_check(&ed.key.clone());
                 }
@@ -659,18 +752,31 @@ impl App {
         }
     }
 
-    /// A back picture found online, cut to the shape of this album's back (a CD's tray card loses
-    /// its folded ends) and kept as if put in by hand; its song names are then read.
-    pub(super) fn save_back_picture(&mut self, ai: usize, bytes: &[u8]) -> Result<(), String> {
-        self.save_part_picture(ai, ART_BACK, bytes, false)
+    /// A picture of one part was saved: it's drawn anew, a back's song names are read, a spine is
+    /// checked for which way up it reads.
+    pub(super) fn part_picture_saved(&mut self, key: &str, part: u8) {
+        let key = key.to_string();
+        *self.cfg.case_art.entry(key.clone()).or_default() |= part;
+        self.lib.forget_art(&(key.clone(), part));
+        if part == ART_BACK {
+            // the colour of the cases made up for it takes the new back in
+            self.covers.remove(&key);
+            // its song names are read, so they can be clicked on the back; a scan the wrong way
+            // up is turned over
+            self.cfg.case_spots.remove(&key);
+            self.lib.ocr_turn_ok.insert(key.clone());
+            self.queue_ocr(&key);
+        }
+        if part == ART_SPINE {
+            self.queue_spine_check(&key);
+        }
     }
+}
 
-    /// A picture of one part found online, cut to its shape here and kept as if put in by hand.
-    /// A spine laid on its side is stood up; `on_tray`: the spine is the folded end of a tray card
-    /// scanned whole. A back's song names are then read.
-    pub(super) fn save_part_picture(&mut self, ai: usize, part: u8, bytes: &[u8], on_tray: bool) -> Result<(), String> {
-        let key = self.albums[ai].key.clone();
-        let fmt = self.fmt_of(ai);
+/// Cuts a picture of one part to its shape and saves it as the album's. Slow (a big picture is
+/// decoded, shrunk and written as PNG, maybe on the network): not for the screen's thread.
+pub(crate) fn make_part_picture(key: &str, fmt: u8, part: u8, bytes: &[u8], on_tray: bool) -> Result<(), String> {
+    {
         let mut img = image::load_from_memory(bytes).map_err(|e| e.to_string())?.to_rgba8();
         let a = aspect(part, fmt);
         let c = if part == ART_SPINE && on_tray {
@@ -688,25 +794,16 @@ impl App {
         let piece = image::imageops::crop_imm(&img, c.left().max(0.0) as u32, c.top().max(0.0) as u32, c.width().max(1.0) as u32, c.height().max(1.0) as u32).to_image();
         let (w, h) = out_size(part, fmt);
         let out = image::imageops::resize(&piece, w, h, image::imageops::FilterType::Triangle);
-        let path = art_path(&key, part).ok_or("No place to save pictures")?;
+        let path = art_path(key, part).ok_or("No place to save pictures")?;
         if let Some(d) = path.parent() {
             let _ = std::fs::create_dir_all(d);
         }
         crate::data::save_png_safely(&out, &path)?;
-        *self.cfg.case_art.entry(key.clone()).or_default() |= part;
-        self.lib.art_tex.remove(&(key.clone(), part));
-        if part == ART_BACK {
-            // its song names are read, so they can be clicked on the back; a scan the wrong way
-            // up is turned over
-            self.cfg.case_spots.remove(&key);
-            self.lib.ocr_turn_ok.insert(key.clone());
-            self.queue_ocr(&key);
-        }
-        if part == ART_SPINE {
-            self.queue_spine_check(&key);
-        }
         Ok(())
     }
+}
+
+impl App {
 
     /// Checks a spine picture reads the same way round as the rest: next, if another is checked.
     pub(super) fn queue_spine_check(&mut self, key: &str) {
@@ -743,14 +840,19 @@ impl App {
             if !self.cfg.spine_upright.contains(&key) {
                 if res == Some(true) {
                     if let Some(path) = art_path(&key, ART_SPINE) {
-                        if let Ok(img) = image::open(&path) {
-                            if crate::data::save_png_safely(&image::imageops::rotate180(&img.to_rgba8()), &path).is_ok() {
-                                self.lib.art_tex.remove(&(key.clone(), ART_SPINE));
-                                if std::env::var("VIBES_SHOT").is_ok() {
-                                    eprintln!("spine turned over: {key}");
+                        // turned over in the background: it's read and written on the data folder
+                        let (tx, k, ctx) = (self.lib.art_sender(), key.clone(), ctx.clone());
+                        std::thread::spawn(move || {
+                            if let Ok(img) = image::open(&path) {
+                                if crate::data::save_png_safely(&image::imageops::rotate180(&img.to_rgba8()), &path).is_ok() {
+                                    if std::env::var("VIBES_SHOT").is_ok() {
+                                        eprintln!("spine turned over: {k}");
+                                    }
+                                    let _ = tx.send(ArtMsg::Changed { key: k, part: ART_SPINE });
+                                    ctx.request_repaint();
                                 }
                             }
-                        }
+                        });
                     }
                 }
                 self.cfg.spine_upright.insert(key);
@@ -783,7 +885,7 @@ impl App {
         match image::open(&path) {
             Ok(img) => match crate::data::save_png_safely(&image::imageops::rotate180(&img.to_rgba8()), &path) {
                 Ok(()) => {
-                    self.lib.art_tex.remove(&(ed.key.clone(), ed.part));
+                    self.lib.forget_art(&(ed.key.clone(), ed.part));
                     if ed.part == ART_SPINE {
                         // your way round is kept
                         self.lib.spine_queue.retain(|k| *k != ed.key);
@@ -804,7 +906,10 @@ impl App {
         if let Some(m) = self.cfg.case_art.get_mut(&ed.key) {
             *m &= !ed.part;
         }
-        self.lib.art_tex.remove(&(ed.key.clone(), ed.part));
+        self.lib.forget_art(&(ed.key.clone(), ed.part));
+        if ed.part == ART_BACK {
+            self.covers.remove(&ed.key);
+        }
         if ed.part == ART_BACK {
             self.cfg.case_spots.remove(&ed.key);
         }
@@ -873,7 +978,7 @@ impl App {
         let key = key.clone();
         self.lib.ocr = None;
         // it may have been turned over
-        self.lib.art_tex.remove(&(key.clone(), ART_BACK));
+        self.lib.forget_art(&(key.clone(), ART_BACK));
         // the next back waiting to be read
         while !self.lib.ocr_queue.is_empty() {
             let next = self.lib.ocr_queue.remove(0);
@@ -1111,7 +1216,7 @@ impl App {
         }
 
         // nothing to cut from yet: a place to drop one, showing what is saved now
-        let saved = self.case_art(ctx, ed.ai, ed.part);
+        let saved = self.case_art_now(ctx, ed.ai, ed.part);
         // a back or spine with no picture can be made up by Vibes instead
         let slot = match ed.part {
             ART_BACK => Some(0),
@@ -1325,7 +1430,7 @@ impl App {
     /// moved by dragging inside it. The wheel zooms in on the picture and a right or middle drag
     /// moves it.
     fn song_marker(&mut self, ui: &mut Ui, ctx: &egui::Context, ed: &mut ArtEditor) {
-        let Some(tex) = self.case_art(ctx, ed.ai, ART_BACK) else { return };
+        let Some(tex) = self.case_art_now(ctx, ed.ai, ART_BACK) else { return };
         let titles: Vec<String> = self.albums[ed.ai].tracks.iter().map(|&t| self.tracks[t].title.clone()).collect();
         if titles.is_empty() {
             return;

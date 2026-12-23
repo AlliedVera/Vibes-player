@@ -24,10 +24,37 @@ pub enum Page {
     No,
 }
 
+/// Writes booklet pages under names this album hasn't used (`list`, its pages so far), and says
+/// which were written, and what stopped the rest. Slow on the network: fine off the screen's thread.
+pub(crate) fn write_pages(key: &str, list: &[String], pages: Vec<(String, Vec<u8>)>) -> (Vec<String>, Option<String>) {
+    let Some(d) = dir() else { return (vec![], Some("No data folder".into())) };
+    if let Err(e) = std::fs::create_dir_all(&d) {
+        return (vec![], Some(e.to_string()));
+    }
+    let stem = format!("{:016x}", crate::gen_art::seed(key));
+    let mut names: Vec<String> = vec![];
+    for (ext, bytes) in pages {
+        // a name not used before, even after pages were removed
+        let mut k = list.len() + names.len();
+        let name = loop {
+            let n = format!("{stem}-{k:03}.{ext}");
+            if !list.contains(&n) && !names.contains(&n) && !d.join(&n).exists() {
+                break n;
+            }
+            k += 1;
+        };
+        if let Err(e) = crate::data::write_safely(&d.join(&name), &bytes) {
+            return (names, Some(e.to_string()));
+        }
+        names.push(name);
+    }
+    (names, None)
+}
 impl App {
     pub(super) fn has_booklet(&self, ai: usize) -> bool {
         self.cfg.booklets.get(&self.albums[ai].key).is_some_and(|v| !v.is_empty())
     }
+
 
     pub(super) fn booklet_pages(&self, ai: usize) -> Vec<PathBuf> {
         let Some(d) = dir() else { return vec![] };
@@ -48,27 +75,12 @@ impl App {
 
     /// Pages as (file type, bytes), kept after the ones the album already has.
     pub(super) fn add_booklet_bytes(&mut self, ai: usize, pages: Vec<(String, Vec<u8>)>) -> Result<usize, String> {
-        let d = dir().ok_or("No data folder")?;
-        std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
         let key = self.albums[ai].key.clone();
-        let stem = format!("{:016x}", crate::gen_art::seed(&key));
-        let mut added = 0;
-        for (ext, bytes) in pages {
-            let list = self.cfg.booklets.entry(key.clone()).or_default();
-            // a name not used before, even after pages were removed
-            let mut k = list.len();
-            let name = loop {
-                let n = format!("{stem}-{k:03}.{ext}");
-                if !list.contains(&n) && !d.join(&n).exists() {
-                    break n;
-                }
-                k += 1;
-            };
-            crate::data::write_safely(&d.join(&name), &bytes).map_err(|e| e.to_string())?;
-            list.push(name);
-            added += 1;
-        }
-        Ok(added)
+        let list = self.cfg.booklets.entry(key.clone()).or_default();
+        let (names, err) = write_pages(&key, list, pages);
+        let added = names.len();
+        list.extend(names);
+        err.map_or(Ok(added), Err)
     }
 
     pub(super) fn remove_booklet(&mut self, ai: usize) {

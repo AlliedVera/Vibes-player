@@ -5,6 +5,11 @@ mod audio;
 mod backup;
 mod ipod;
 mod integrity;
+mod open_with;
+mod mixes;
+#[cfg(test)]
+mod icon_art;
+mod perf;
 mod ipod_db;
 mod booklet;
 mod case_skin;
@@ -460,6 +465,24 @@ struct App {
     mini_vol_hover: bool, // the wheel changes the volume instead of the album
     /// dominant colour per album cover
     tints: HashMap<String, Color32>,
+    /// album key -> the colour of the cases Vibes makes up, when it has a back picture too
+    case_tints: HashMap<String, Color32>,
+    /// songs this copy was started with, from Explorer, and when to look for more
+    open_first: Vec<PathBuf>,
+    /// the sleep timer
+    sleep: Option<Sleep>,
+    /// the Playlists page, when it's open
+    mixes: Option<mixes::Page>,
+    /// where the song was last seen playing, and where it last stopped short of its end
+    heard_pos: f32,
+    cut_at: Option<f32>,
+    /// the mixes' covers
+    mix_art: HashMap<String, TextureHandle>,
+    /// started from Explorer with a song: the view to come back in next time, as this one is mini
+    opened_small: Option<u8>,
+    /// the window's size as it last settled, for the view it is in
+    settled_size: Option<[f32; 2]>,
+    open_check: f64,
     /// play button colour on screen, gliding towards the current cover's
     tint: [f32; 3],
     /// song the track list last scrolled to
@@ -595,6 +618,16 @@ impl App {
             mini_vol: false,
             mini_vol_hover: false,
             tints: HashMap::new(),
+            case_tints: HashMap::new(),
+            open_first: open_with::songs_in_args(),
+            sleep: None,
+            mixes: None,
+            heard_pos: 0.0,
+            cut_at: None,
+            mix_art: HashMap::new(),
+            opened_small: None,
+            settled_size: None,
+            open_check: 0.0,
             tint: [ACCENT.r() as f32, ACCENT.g() as f32, ACCENT.b() as f32],
             queue: vec![],
             qi: 0,
@@ -681,6 +714,9 @@ impl App {
         if app.cfg.view == 3 {
             cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(LIBRARY_MIN));
         }
+        // and each view at its own size: the window may have been left small last time (a song
+        // opened from Explorer starts the mini player)
+        // (sent on the first frame: the window isn't there yet)
         if app.cfg.on_top {
             cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
         }
@@ -725,6 +761,7 @@ impl App {
     fn rebuild(&mut self, keep: Option<String>) {
         let keep = keep.or_else(|| self.current_album_key());
         self.tracks.iter_mut().for_each(library::fill_disc);
+        library::fill_album_artists(&mut self.tracks);
         self.albums = build_albums(&self.tracks);
         self.lib.dirty = true;
         self.view = (0..self.albums.len()).collect();
@@ -875,7 +912,13 @@ impl App {
     // ---- covers --------------------------------------------------------
 
     fn poll_covers(&mut self, ctx: &egui::Context) {
-        while let Ok(r) = self.cover_rx.try_recv() {
+        // a few a frame: each is a picture to send to the graphics card. The rest next frame,
+        // which comes at once.
+        for n in 0..4 {
+            let Ok(r) = self.cover_rx.try_recv() else { break };
+            if n == 3 {
+                ctx.request_repaint();
+            }
             if r.skipped {
                 // passed over while browsing by: asked for again when it is next in view
                 self.covers.remove(&r.key);
@@ -883,8 +926,12 @@ impl App {
             }
             match r.image {
                 Some(img) => {
-                    let amb = ambient_image(&img);
-                    self.tints.insert(r.key.clone(), dominant_color(&img));
+                    let amb = r.ambient.unwrap_or_else(|| ambient_image(&img));
+                    self.tints.insert(r.key.clone(), r.tint);
+                    match r.case_tint {
+                        Some(c) => self.case_tints.insert(r.key.clone(), c),
+                        None => self.case_tints.remove(&r.key),
+                    };
                     let soft = if theme::pixel() { TextureOptions::NEAREST } else { TextureOptions::LINEAR };
                     self.ambient.insert(r.key.clone(), ctx.load_texture(format!("amb-{}", r.key), amb, soft));
                     let h = if theme::pixel() && self.cfg.pixel_covers {
@@ -1097,6 +1144,8 @@ impl App {
 
     fn play_current(&mut self) {
         let Some(t) = self.queue.get(self.qi).cloned() else { return };
+        self.heard_pos = 0.0;
+        self.cut_at = None;
         self.resume = None;
         if self.cfg.radio.on {
             self.radio_leave();
@@ -1111,6 +1160,12 @@ impl App {
                 self.fails = 0;
                 if self.follow {
                     self.follow_playing();
+                }
+                // the song after this one is read into memory meanwhile
+                let next = if self.qi + 1 < self.queue.len() { self.queue.get(self.qi + 1) } else if self.cfg.repeat == 1 { self.queue.first() } else { None };
+                if let Some(n) = next {
+                    let p = crate::cue::split(&n.path).map(|(f, _)| f).unwrap_or_else(|| n.path.clone());
+                    audio::preload(&p);
                 }
             }
             Err(e) => {
@@ -1275,6 +1330,15 @@ impl App {
     }
 
     fn on_track_end(&mut self) {
+        // the sleep timer set to the end of this song
+        if matches!(self.sleep, Some(Sleep::AfterSong)) {
+            self.sleep = None;
+            self.audio.stop();
+            if self.qi + 1 < self.queue.len() {
+                self.qi += 1;
+            }
+            return;
+        }
         match self.cfg.repeat {
             2 => self.play_current(),
             _ => {
@@ -2069,6 +2133,7 @@ impl App {
                 self.eq_open = !self.eq_open;
                 self.show_settings = false;
             }
+            self.sleep_button(ui, ctx);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let w = ui.available_width().min(190.0);
                 if let Some(v) = volume_bar(ui, self.audio.volume, w) {
@@ -2078,6 +2143,69 @@ impl App {
         });
     }
 
+    /// The sleep timer's button: what's left, and a menu of times.
+    fn sleep_button(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        let label = match self.sleep {
+            None => "Sleep".to_string(),
+            Some(Sleep::AfterSong) => "Sleep: song end".to_string(),
+            Some(Sleep::At(t)) => format!("Sleep: {} min", ((t - now) / 60.0).ceil().max(1.0) as u32),
+        };
+        let b = glass_button(ui, &label, self.sleep.is_some()).on_hover_text("Sleep timer: pause the music later");
+        egui::Popup::menu(&b).show(|ui| {
+            ui.set_min_width(150.0);
+            if ui.add(egui::Button::selectable(matches!(self.sleep, Some(Sleep::AfterSong)), "At the end of this song")).clicked() {
+                self.sleep = Some(Sleep::AfterSong);
+                ui.close();
+            }
+            for m in [15, 30, 45, 60, 90] {
+                if ui.button(format!("In {m} minutes")).clicked() {
+                    self.sleep = Some(Sleep::At(now + m as f64 * 60.0));
+                    ui.close();
+                }
+            }
+            if self.sleep.is_some() {
+                ui.separator();
+                if ui.button("Turn off").clicked() {
+                    self.sleep = None;
+                    ui.close();
+                }
+            }
+        });
+        if matches!(self.sleep, Some(Sleep::At(_))) {
+            // the minutes left keep counting down
+            ctx.request_repaint_after(Duration::from_secs(5));
+        }
+    }
+
+    /// The sleep timer: the music fades over its last 20 seconds, then pauses.
+    fn tick_sleep(&mut self, ctx: &egui::Context) {
+        let Some(Sleep::At(t)) = self.sleep else {
+            // turned off or changed while it was fading: back to full
+            if self.audio.fade() < 1.0 {
+                self.audio.set_fade(1.0);
+            }
+            return;
+        };
+        let left = t - ctx.input(|i| i.time);
+        if left <= 0.0 {
+            self.sleep = None;
+            if self.cfg.radio.on {
+                self.radio_leave();
+            }
+            if self.audio.has_track() {
+                self.audio.set_paused(true);
+            }
+            self.audio.set_fade(1.0);
+            return;
+        }
+        if left < 20.0 {
+            self.audio.set_fade((left / 20.0) as f32);
+            ctx.request_repaint_after(Duration::from_millis(100));
+        } else if self.audio.fade() < 1.0 {
+            self.audio.set_fade(1.0);
+        }
+    }
     fn settings_page(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         const TABS: [&str; 8] = ["Folders", "Playback", "Window", "Data", "Stats", "About", "Look", "File check"];
         const ORDER: [usize; 8] = [0, 1, 6, 2, 3, 7, 4, 5];
@@ -2614,26 +2742,54 @@ fn volume_bar(ui: &mut Ui, v: f32, width: f32) -> Option<f32> {
     new
 }
 
+/// When the sleep timer pauses the music.
+#[derive(Clone, Copy)]
+enum Sleep {
+    /// at this time (egui's clock)
+    At(f64),
+    /// when the playing song ends
+    AfterSong,
+}
 fn glass_pill(p: &egui::Painter, rect: Rect, radius: f32, t: f32, tint: Option<Color32>) {
     theme::pill(p, rect, radius, t, tint);
 }
 
 /// The colour that stands out most on a cover, toned so white symbols stay readable on it.
 fn dominant_color(img: &egui::ColorImage) -> Color32 {
+    dominant_color_of(&[img])
+}
+
+/// The colour that stands out most across several pictures (a front and a back), each counting
+/// the same however big it is.
+fn dominant_color_of(imgs: &[&egui::ColorImage]) -> Color32 {
     const BINS: usize = 24;
     let mut bins = [[0f32; 4]; BINS]; // weight, weighted r, g, b
     let mut n = 0f32;
-    for c in img.pixels().iter().step_by(7).filter(|c| c.a() > 200) {
-        n += 1.0;
-        let h = egui::ecolor::Hsva::from(*c);
-        if h.s < 0.2 || h.v < 0.12 {
+    for img in imgs {
+        let mut one = [[0f32; 4]; BINS];
+        let mut m = 0f32;
+        for c in img.pixels().iter().step_by(7).filter(|c| c.a() > 200) {
+            m += 1.0;
+            let h = egui::ecolor::Hsva::from(*c);
+            if h.s < 0.2 || h.v < 0.12 {
+                continue;
+            }
+            let w = h.s * h.v;
+            let b = &mut one[(h.h * BINS as f32) as usize % BINS];
+            for (slot, v) in b.iter_mut().zip([1.0, c.r() as f32, c.g() as f32, c.b() as f32]) {
+                *slot += w * v;
+            }
+        }
+        if m == 0.0 {
             continue;
         }
-        let w = h.s * h.v;
-        let b = &mut bins[(h.h * BINS as f32) as usize % BINS];
-        for (slot, v) in b.iter_mut().zip([1.0, c.r() as f32, c.g() as f32, c.b() as f32]) {
-            *slot += w * v;
+        // as if every picture had the same number of pixels
+        for (all, b) in bins.iter_mut().zip(one) {
+            for k in 0..4 {
+                all[k] += b[k] / m;
+            }
         }
+        n += 1.0;
     }
     // neighbouring hues count together
     let sum = |i: usize| -> [f32; 4] {
@@ -3362,6 +3518,7 @@ impl App {
     /// VIBES_LIB_MODE picks its view, VIBES_SETLIST=1 opens the setlist. VIBES_SHOT=file.png saves a picture of the window after
     /// VIBES_SHOT_DELAY seconds (VIBES_SHOT_OPEN=1 opens the first album first), then quits.
     fn dev_hooks(&mut self, ctx: &egui::Context) {
+        perf::frame_end();
         self.ipod_dev();
         let first = !ctx.data(|d| d.get_temp::<bool>(egui::Id::new("dev_started")).unwrap_or(false));
         if first {
@@ -3378,6 +3535,14 @@ impl App {
             }
             if let Some(m) = std::env::var("VIBES_LIB_MODE").ok().and_then(|s| s.parse().ok()) {
                 self.cfg.lib_mode = m;
+            }
+            // VIBES_MIXES=1 opens the Playlists page, VIBES_MIXES=name one of its mixes
+            if let Ok(m) = std::env::var("VIBES_MIXES") {
+                let mut page = mixes::Page::default();
+                if m != "1" {
+                    page.open = Some((m, false));
+                }
+                self.mixes = Some(page);
             }
             if let Some(v) = std::env::var("VIBES_LIB_SORT").ok().and_then(|s| s.parse().ok()) {
                 self.cfg.lib_sort = v;
@@ -3658,6 +3823,25 @@ impl App {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        perf::frame_start();
+        self.poll_open(ctx);
+        // the window's size, once it has settled after a switch, so each view starts at its own
+        if ctx.input(|i| i.time) - self.switched_at > 0.6 {
+            self.settled_size = ctx.input(|i| i.viewport().inner_rect).map(|r| [r.width(), r.height()]).or(self.settled_size);
+        } else {
+            self.settled_size = None;
+        }
+        self.tick_sleep(ctx);
+        if ctx.cumulative_pass_nr() == 1 && self.open_first.is_empty() && std::env::var("VIBES_WIN").is_err() {
+            let own = match self.cfg.view {
+                3 => Some(self.cfg.lib_size),
+                0 | 1 => Some(self.cfg.normal_size),
+                _ => None,
+            };
+            if let Some([w, h]) = own.filter(|s| s[0] >= 100.0 && s[1] >= 100.0) {
+                resize_on_screen(ctx, vec2(w, h));
+            }
+        }
         self.poll_scan(ctx);
         self.watch_folders(ctx);
         self.poll_backup(ctx);
@@ -3682,6 +3866,7 @@ impl eframe::App for App {
         self.lookup_tick(ctx);
         // song names read off back covers, wherever you are in the app
         self.poll_ocr(ctx);
+        self.poll_art(ctx);
         // spines turned to read the same way
         self.poll_spine_check(ctx);
         self.poll_check();
@@ -3691,7 +3876,26 @@ impl eframe::App for App {
         }
         if self.audio.has_track() {
             if self.audio.finished() {
-                self.on_track_end();
+
+                // a song that stops well before its end didn't end: a read failed (music on a
+                // network share). It goes on from there, unless it stops at the same place again.
+                let len = self.queue.get(self.qi).map(|t| t.secs as f32).unwrap_or(0.0);
+                let at = self.heard_pos;
+                let again = self.cut_at.is_some_and(|c| at < c + 2.0);
+                match self.queue.get(self.qi).map(|t| t.path.clone()) {
+                    Some(path) if len > 20.0 && at > 0.5 && at < len - 6.0 && !again => {
+                        eprintln!("{} stopped at {at:.1} s of {len:.0}: going on from there", path.display());
+                        self.cut_at = Some(at);
+                        if self.audio.play_file(&path).is_ok() {
+                            self.audio.seek((at - 0.3).max(0.0));
+                        } else {
+                            self.on_track_end();
+                        }
+                    }
+                    _ => self.on_track_end(),
+                }
+            } else {
+                self.heard_pos = self.audio.pos();
             }
             if !self.audio.is_paused() {
                 ctx.request_repaint_after(Duration::from_millis(250));
@@ -3894,6 +4098,18 @@ impl eframe::App for App {
                 }
             }
         }
+        // VIBES_SCROLL=t,secs,x,y: from t seconds in, scrolls down steadily for secs seconds at x,y
+        let n: Vec<f32> = std::env::var("VIBES_SCROLL").unwrap_or_default().split(',').filter_map(|s| s.trim().parse().ok()).collect();
+        if let (Some(time), &[t, secs, x, y]) = (raw.time, &n[..]) {
+            let since = time as f32 - t;
+            if (0.0..secs).contains(&since) {
+                raw.events.push(egui::Event::PointerMoved(pos2(x, y)));
+                raw.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -14.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: egui::Modifiers::NONE });
+            }
+            if since < secs + 1.0 {
+                _ctx.request_repaint();
+            }
+        }
         raw.events.extend(made);
         let Some(v) = std::env::var("VIBES_DRAG").ok() else { return };
         let n: Vec<f32> = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
@@ -3928,7 +4144,20 @@ impl eframe::App for App {
             let at = if self.audio.has_track() { Some(self.audio.pos()) } else { self.resume };
             Some((t.path.clone(), at?))
         });
+        if let Some(s) = self.settled_size.filter(|s| s[0] >= 100.0 && s[1] >= 100.0) {
+            match self.cfg.view {
+                2 => self.cfg.mini_size = [s[0].min(s[1]); 2],
+                3 => self.cfg.lib_size = s,
+                _ => self.cfg.normal_size = s,
+            }
+        }
+        // started small for a song from Explorer: next time opens as it was before
+        let view = self.cfg.view;
+        if let (2, Some(v)) = (view, self.opened_small) {
+            self.cfg.view = v;
+        }
         eframe::set_value(storage, "cfg", &self.cfg);
+        self.cfg.view = view;
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -3958,6 +4187,10 @@ fn smooth_note() -> Option<PathBuf> {
 }
 
 fn main() -> eframe::Result {
+    // a song opened from Explorer while Vibes is open: that copy plays it
+    if open_with::hand_over(&open_with::songs_in_args()) {
+        return Ok(());
+    }
     let portable = portable_dir();
     if portable.is_none() {
         win::mark_running();
@@ -3983,3 +4216,34 @@ fn main() -> eframe::Result {
     eframe::run_native(&app_name(), opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn solid(c: Color32, side: usize) -> egui::ColorImage {
+        egui::ColorImage::new([side, side], vec![c; side * side])
+    }
+
+    #[test]
+    fn a_case_colour_comes_from_front_and_back() {
+        let grey = solid(Color32::from_gray(120), 40);
+        let blue = solid(Color32::from_rgb(30, 60, 220), 40);
+        let red = solid(Color32::from_rgb(220, 40, 30), 300);
+        // a grey front leaves the back's colour
+        let c = dominant_color_of(&[&grey, &blue]);
+        assert!(c.b() > c.r() && c.b() > c.g(), "{c:?}");
+        // a front alone, as before
+        let c = dominant_color_of(&[&red]);
+        assert!(c.r() > c.b(), "{c:?}");
+        // half red, half blue on the back, red front: red, though the back is the smaller picture
+        let mut half = solid(Color32::from_rgb(220, 40, 30), 40);
+        for p in half.pixels_mut().iter_mut().skip(800) {
+            *p = Color32::from_rgb(30, 60, 220);
+        }
+        let c = dominant_color_of(&[&red, &half]);
+        assert!(c.r() > c.b(), "{c:?}");
+        // nothing colourful anywhere: the plain grey
+        assert_eq!(dominant_color_of(&[&grey, &grey]), Color32::from_gray(112));
+    }
+}

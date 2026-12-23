@@ -32,6 +32,7 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn CreateMutexW(attrs: *const c_void, owner: i32, name: *const u16) -> isize;
+    fn GetLastError() -> u32;
     fn GetCurrentThread() -> isize;
     fn SetThreadPriority(thread: isize, priority: i32) -> i32;
 }
@@ -75,6 +76,31 @@ pub fn mark_running() {
     let name: Vec<u16> = "VibesMusicPlayer\0".encode_utf16().collect();
     // SAFETY: the name is null-terminated and outlives the call
     unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+}
+
+/// True for the first copy of Vibes to ask with this name; a later one gets false while the
+/// first is running. The first keeps the name until it closes.
+pub fn first_of(name: &str) -> bool {
+    let name: Vec<u16> = format!("{name}\0").encode_utf16().collect();
+    // SAFETY: the name is null-terminated and outlives the call; the error is read straight after
+    unsafe {
+        let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        const ERROR_ALREADY_EXISTS: u32 = 183;
+        h == 0 || GetLastError() != ERROR_ALREADY_EXISTS
+    }
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn AllowSetForegroundWindow(pid: u32) -> i32;
+}
+
+/// The copy already running may bring its window to the front (this one was just started by
+/// the user, so it may hand that on).
+pub fn let_others_come_forward() {
+    const ASFW_ANY: u32 = u32::MAX;
+    // SAFETY: no pointers involved
+    unsafe { AllowSetForegroundWindow(ASFW_ANY) };
 }
 
 const WM_SIZING: u32 = 0x0214;

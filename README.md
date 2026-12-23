@@ -64,6 +64,9 @@ Vibes starts with your Windows Music folder. To add others, open the gear menu a
 - Browse with the mouse wheel, by dragging, or with the arrow keys.
 - The shuffle button (or **S**) goes through the whole library, the album that is playing, and off. The song that is on keeps playing; what comes after it changes.
 - Vibes remembers the song you were on when you close it. Press play to carry on from the same place.
+- **Sleep** next to the equalizer pauses the music at the end of the song that is on, or in 15 to 90 minutes. The music fades out over its last 20 seconds; the button shows the minutes left.
+- Songs are read into memory as they play, and the next one is read in while this one plays, so music on a network share or a slow disk never stops to wait for it. A song that stops short of its end anyway (the share dropped out) carries on from where it stopped.
+- With the installer, Vibes is offered under **Open with** for music files in Windows Explorer. A song opened that way plays in the mini player, or in the Vibes that is already open.
 - The list button at the top shows or hides the songs. The one next to it picks what is shown above them: cover flow, one big cover, the mosaic or the visualiser. In a wider window each has a button of its own.
 
 | Key | Action |
@@ -125,6 +128,8 @@ Click the bookshelf button at the top, or press **L**. Each view keeps its own w
 - Click a case and it comes forward and turns over. Click a song on the back to play it, or drag it onto the playlist. Drag the case itself to turn it round and look at its sides and front; let go and it settles on whichever side is nearer, and a click on the front turns it back over. Esc or a click outside puts it back.
 - Open **Playlist** on the right and drag cases onto it. Drag songs inside it to reorder them, or drag one out of the panel to remove it. Double-click a song to play the playlist from there. The arrow at its top right, or the **Playlist** button, folds it away for more room.
 - Use **+** and **...** to make, rename, clear or delete playlists.
+- **Playlists** at the top opens a page of mixes Vibes makes for you, new every day: a Supermix of what you play most and more like it, On Repeat, Feel Good, Late Night Jazz, Chill, Energy Boost, Forgotten Favourites, Fresh in Your Library, Never Played, and mixes of the decades and genres you have most of. They are picked from your genres, years and plays, and from the tempo and key Vibes worked out. Your own playlists are on the same page. Each has a cover with its name on it. Open one for its songs, then Play, Shuffle, or click a song to start there. Save a mix as a playlist to keep today's songs, or **Edit** one of yours to change it beside the shelves.
+- A click on a case can be followed straight away by a drag to turn it, even while it is still coming forward.
 - In a narrow window, Look, Sort and Show fold into one **View** menu, and an open case's buttons fold into an **Album** menu. The library window doesn't get smaller than 640 x 480.
 - Right-click a case (or use **Case art...** on its back) to give it your own front, spine and back. Choose, paste or drop any picture, then drag the box over the part you want. The box keeps the real shape of each part, so one scan of a tray card gives you both the back and the spine.
 - With a back picture, the opened case shows that picture, and you click a song where it is printed to play it (or drag it onto the playlist). When you save a back picture, Vibes reads the song titles printed on it. Reading uses the system's own text recognition, so nothing is sent anywhere.
