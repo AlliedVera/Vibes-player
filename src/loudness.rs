@@ -4,7 +4,7 @@
 //! spread over the song, in a background thread.
 
 use super::*;
-use rodio::{Decoder, Source as _};
+use rodio::Source as _;
 use std::path::Path;
 
 /// K-weighting filter: a treble shelf followed by a low cut.
@@ -75,7 +75,7 @@ fn gated(blocks: &[f64]) -> Option<f32> {
 
 /// Loudness of a file in LUFS, from `parts` excerpts of 6 seconds (0 = the whole file).
 fn measure(path: &Path, parts: u32) -> Option<f32> {
-    let mut dec = Decoder::try_from(std::fs::File::open(path).ok()?).ok()?;
+    let mut dec = crate::audio::open(path).ok()?;
     let mut blocks = vec![];
     let secs = dec.total_duration().map(|d| d.as_secs_f32()).unwrap_or(0.0);
     if parts > 0 && secs > parts as f32 * 10.0 {
@@ -90,7 +90,7 @@ fn measure(path: &Path, parts: u32) -> Option<f32> {
         if let Some(l) = gated(&blocks) {
             return Some(l);
         }
-        dec = Decoder::try_from(std::fs::File::open(path).ok()?).ok()?; // can't seek: read it all
+        dec = crate::audio::open(path).ok()?; // can't seek: read it all
         blocks.clear();
     }
     let (ch, rate) = (dec.channels().get() as usize, dec.sample_rate().get());

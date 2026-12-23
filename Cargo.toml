@@ -1,6 +1,6 @@
 [package]
 name = "vibes"
-version = "0.1.0"
+version = "0.3.1"
 edition = "2024"
 
 [dependencies]
@@ -11,9 +11,13 @@ image = { version = "0.25.10", default-features = false, features = ["jpeg", "pn
 lofty = "0.26.0"
 rfd = "0.18.0"
 rodio = { version = "0.23.0", default-features = false, features = ["symphonia-all", "playback"] }
+# the decoder rodio plays with, used directly by the file check (the same copy: nothing more is built)
+symphonia = { version = "0.5.5", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 walkdir = "3.1.1"
+filmcraft-ac3 = "=0.9.0"
+ron = "0.12"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
@@ -24,9 +28,10 @@ objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-vision = "0.3"
 objc2-core-foundation = "0.3"
+souvlaki = { version = "0.9", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.61", features = ["Media_Ocr", "Graphics_Imaging", "Storage_Streams", "Foundation", "Foundation_Collections", "Globalization"] }
+windows = { version = "0.61", features = ["Media_Ocr", "Graphics_Imaging", "Storage_Streams", "Foundation", "Foundation_Collections", "Globalization", "Media", "Win32_Foundation", "Win32_System_WinRT"] }
 
 
 [profile.release]

@@ -2,3 +2,4 @@
 /dist
 /*.exe
 Vibes-data/
+.DS_Store

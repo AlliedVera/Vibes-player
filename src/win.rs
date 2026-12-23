@@ -32,14 +32,75 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn CreateMutexW(attrs: *const c_void, owner: i32, name: *const u16) -> isize;
+    fn GetLastError() -> u32;
+    fn GetCurrentThread() -> isize;
+    fn SetThreadPriority(thread: isize, priority: i32) -> i32;
 }
 
+/// Lets everything else on the computer go before this thread.
+pub fn step_back() {
+    // SAFETY: the current thread's handle is always good; -2 is THREAD_PRIORITY_LOWEST
+    unsafe { SetThreadPriority(GetCurrentThread(), -2) };
+}
+
+#[repr(C)]
+struct MonitorInfo {
+    size: u32,
+    monitor: WinRect,
+    work: WinRect,
+    flags: u32,
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
+    fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfo) -> i32;
+}
+
+/// The part of the screen the window is on that windows may use (all but the taskbar), in
+/// pixels: left, top, right, bottom.
+pub fn work_area() -> Option<[i32; 4]> {
+    let hwnd = HWND.load(Ordering::Relaxed);
+    if hwnd == 0 {
+        return None;
+    }
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    let mut info = MonitorInfo { size: std::mem::size_of::<MonitorInfo>() as u32, monitor: WinRect { left: 0, top: 0, right: 0, bottom: 0 }, work: WinRect { left: 0, top: 0, right: 0, bottom: 0 }, flags: 0 };
+    // SAFETY: the window handle is ours; info is sized as the call expects
+    let ok = unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) };
+    (ok != 0).then_some([info.work.left, info.work.top, info.work.right, info.work.bottom])
+}
 /// Named mutex the installer and uninstaller look for, so they can ask to close Vibes first.
 /// Never released on purpose: Windows drops it when the process ends.
 pub fn mark_running() {
     let name: Vec<u16> = "VibesMusicPlayer\0".encode_utf16().collect();
     // SAFETY: the name is null-terminated and outlives the call
     unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+}
+
+/// True for the first copy of Vibes to ask with this name; a later one gets false while the
+/// first is running. The first keeps the name until it closes.
+pub fn first_of(name: &str) -> bool {
+    let name: Vec<u16> = format!("{name}\0").encode_utf16().collect();
+    // SAFETY: the name is null-terminated and outlives the call; the error is read straight after
+    unsafe {
+        let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        const ERROR_ALREADY_EXISTS: u32 = 183;
+        h == 0 || GetLastError() != ERROR_ALREADY_EXISTS
+    }
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn AllowSetForegroundWindow(pid: u32) -> i32;
+}
+
+/// The copy already running may bring its window to the front (this one was just started by
+/// the user, so it may hand that on).
+pub fn let_others_come_forward() {
+    const ASFW_ANY: u32 = u32::MAX;
+    // SAFETY: no pointers involved
+    unsafe { AllowSetForegroundWindow(ASFW_ANY) };
 }
 
 const WM_SIZING: u32 = 0x0214;
@@ -88,6 +149,11 @@ pub fn attach(window: &impl HasWindowHandle) {
     }
 }
 
+/// Our window, 0 before it is there.
+pub fn hwnd() -> isize {
+    HWND.load(Ordering::Relaxed)
+}
+
 pub fn set_mini(on: bool) {
     MINI.store(on, Ordering::Relaxed);
     let hwnd = HWND.load(Ordering::Relaxed);
@@ -99,6 +165,21 @@ pub fn set_mini(on: bool) {
     for (attr, v) in [(DWMWA_BORDER_COLOR, border), (DWMWA_WINDOW_CORNER_PREFERENCE, corners)] {
         // SAFETY: both attributes take a 4-byte value; older Windows just returns an error
         unsafe { DwmSetWindowAttribute(hwnd, attr, (&raw const v).cast(), 4) };
+    }
+}
+
+/// Has Windows round the tiny window's corners, for when what is in it has no rounded corners itself.
+pub fn round_mini(on: bool) {
+    static NOW: AtomicBool = AtomicBool::new(false);
+    let hwnd = HWND.load(Ordering::Relaxed);
+    if hwnd == 0 || !MINI.load(Ordering::Relaxed) {
+        NOW.store(false, Ordering::Relaxed);
+        return;
+    }
+    if NOW.swap(on, Ordering::Relaxed) != on {
+        let v: u32 = if on { 2 } else { 1 };
+        // SAFETY: as above
+        unsafe { DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, (&raw const v).cast(), 4) };
     }
 }
 

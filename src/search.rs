@@ -77,17 +77,8 @@ impl App {
         let (rect, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
         let focused = ctx.memory(|m| m.has_focus(id));
         let t = ctx.animate_bool_with_time(id.with("glow"), focused, 0.14);
-        ui.painter().rect_filled(rect, 14.0, Color32::from_black_alpha(80));
-        ui.painter().rect_stroke(
-            rect,
-            14.0,
-            Stroke::new(1.0, Color32::from_white_alpha((EDGE as f32 + 70.0 * t) as u8)),
-            egui::StrokeKind::Inside,
-        );
-        let m = pos2(rect.left() + 14.0, rect.center().y - 1.0);
-        let st = Stroke::new(1.5, Color32::from_gray(180));
-        ui.painter().circle_stroke(m, 4.0, st);
-        ui.painter().line_segment([m + vec2(3.0, 3.0), m + vec2(6.0, 6.0)], st);
+        theme::well(ui.painter(), rect, 14.0, t);
+        looking_glass(ui.painter(), pos2(rect.left() + 14.0, rect.center().y - 1.0), Color32::from_gray(180));
 
         // list navigation; taken before the text field sees the keys
         let (mut pick, mut moved) = (None, false);
@@ -128,16 +119,8 @@ impl App {
                 .align(egui::Align2::LEFT_CENTER)
                 .desired_width(field.width()),
         );
-        if has_text {
-            let x = Rect::from_center_size(pos2(rect.right() - 14.0, rect.center().y), vec2(20.0, 20.0));
-            let xr = ui.interact(x, id.with("clear"), Sense::click());
-            let col = if xr.hovered() { Color32::WHITE } else { Color32::from_gray(170) };
-            for s in [-1.0, 1.0] {
-                ui.painter().line_segment([x.center() + vec2(-3.5, -3.5 * s), x.center() + vec2(3.5, 3.5 * s)], Stroke::new(1.5, col));
-            }
-            if xr.clicked() {
-                self.search.text.clear();
-            }
+        if has_text && clear_cross(ui, pos2(rect.right() - 14.0, rect.center().y), id.with("clear")) {
+            self.search.text.clear();
         }
         if self.search.text != self.search.last {
             self.search.last = self.search.text.clone();
@@ -190,17 +173,14 @@ impl App {
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(28, 28, 38, 246))
-                    .stroke(Stroke::new(1.0, Color32::from_white_alpha(EDGE)))
-                    .corner_radius(14)
-                    .inner_margin(6)
+                theme::dialog_frame(6)
+                    .shadow(theme::shadow(false))
                     .show(ui, |ui| {
                         let iw = w - 14.0;
                         ui.set_width(iw);
                         if self.search.hits.is_empty() {
                             ui.add_space(6.0);
-                            ui.vertical_centered(|ui| ui.label(egui::RichText::new("No songs or albums found").color(DIM)));
+                            ui.vertical_centered(|ui| ui.label(egui::RichText::new("No songs or albums found").color(dim())));
                             ui.add_space(6.0);
                             return;
                         }
@@ -212,7 +192,7 @@ impl App {
                                 if name != section {
                                     section = name;
                                     let (r, _) = ui.allocate_exact_size(vec2(iw, 20.0), Sense::hover());
-                                    ui.painter().text(pos2(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, name, FontId::proportional(12.0), DIM);
+                                    ui.painter().text(pos2(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, name, theme::font(12.0), dim());
                                 }
                                 if self.search_row(ui, h, i == self.search.sel, scroll, iw) {
                                     pick = Some(h);
@@ -247,10 +227,33 @@ impl App {
             }
         };
         let p = ui.painter();
-        let sr = p.text(pos2(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, side, FontId::proportional(12.5), DIM);
+        let sr = p.text(pos2(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, side, theme::font(12.5), dim());
         let tw = sr.left() - r.left() - 18.0;
-        elided(p, pos2(r.left() + 8.0, r.top() + 11.5), title, 14.0, Color32::from_gray(238), tw);
-        elided(p, pos2(r.left() + 8.0, r.top() + 27.5), &sub, 12.0, DIM, tw);
+        elided(p, pos2(r.left() + 8.0, r.top() + 11.5), title, theme::ts(14.0), Color32::from_gray(238), tw);
+        elided(p, pos2(r.left() + 8.0, r.top() + 27.5), &sub, theme::ts(12.0), dim(), tw);
         resp.clicked()
     }
+}
+
+/// The sign for searching, drawn small.
+pub fn looking_glass(p: &egui::Painter, c: Pos2, col: Color32) {
+    if theme::pixel() {
+        // a ring of dots and a handle
+        theme::dots(p, c, "###/#.#/###", 2.0, col);
+        theme::dots(p, c + vec2(5.0, 5.0), "#./.#", 2.0, col);
+        return;
+    }
+    let st = Stroke::new(1.5, col);
+    p.circle_stroke(c, 4.0, st);
+    p.line_segment([c + vec2(3.0, 3.0), c + vec2(6.0, 6.0)], st);
+}
+
+/// The small cross that empties a search box.
+pub fn clear_cross(ui: &mut Ui, c: Pos2, id: egui::Id) -> bool {
+    let r = ui.interact(Rect::from_center_size(c, vec2(20.0, 20.0)), id, Sense::click());
+    let col = if r.hovered() { Color32::WHITE } else { Color32::from_gray(170) };
+    for s in [-1.0, 1.0] {
+        ui.painter().line_segment([c + vec2(-3.5, -3.5 * s), c + vec2(3.5, 3.5 * s)], Stroke::new(1.5, col));
+    }
+    r.clicked()
 }
